@@ -1,0 +1,291 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "Authenticated Firebase staff or admin profile with isolated PII",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "username": { "type": "string", "maxLength": 64 },
+        "name": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "role": { "type": "string", "enum": ["admin", "hq_admin", "hq_warehouse", "hq_finance", "branch_manager", "branch_staff", "cashier"] },
+        "storeId": { "type": "string", "enum": ["HQ", "BRANCH_A", "BRANCH_B", "BRANCH_C"] },
+        "storeName": { "type": "string", "maxLength": 64 },
+        "passwordHash": { "type": "string", "minLength": 32, "maxLength": 128 }
+      },
+      "required": ["id", "name", "role", "storeId"]
+    },
+    "AdminRole": {
+      "title": "AdminRole",
+      "description": "Trusted database admin registry document",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "grantedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["uid"]
+    },
+    "StaffAccount": {
+      "title": "StaffAccount",
+      "description": "Normalized POS terminal staff account record storing SHA-256 credential hash only",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "username": { "type": "string", "maxLength": 64 },
+        "name": { "type": "string", "maxLength": 128 },
+        "role": { "type": "string", "maxLength": 32 },
+        "storeId": { "type": "string", "enum": ["HQ", "BRANCH_A", "BRANCH_B", "BRANCH_C"] },
+        "passwordHash": { "type": "string", "minLength": 32, "maxLength": 128 }
+      },
+      "required": ["id", "username", "role", "storeId"]
+    },
+    "Product": {
+      "title": "Product",
+      "description": "Lottery scratch ticket product with multi-store atomic inventory counters",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "gameNo": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "denomination": { "type": "number" },
+        "ticketsPerBook": { "type": "number" },
+        "commissionRate": { "type": "number" },
+        "barcode": { "type": "string", "maxLength": 64 },
+        "barcodePrefix": { "type": "string", "maxLength": 32 }
+      },
+      "required": ["id", "gameNo", "name", "denomination", "ticketsPerBook"]
+    },
+    "Sale": {
+      "title": "Sale",
+      "description": "Retail POS sale transaction of scratch tickets",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "saleNo": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "storeId": { "type": "string", "enum": ["HQ", "BRANCH_A", "BRANCH_B", "BRANCH_C"] },
+        "totalAmount": { "type": "number" },
+        "prizeRedemptionAmount": { "type": "number" },
+        "saleDate": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "saleNo", "storeId", "totalAmount"]
+    },
+    "ShiftHandover": {
+      "title": "ShiftHandover",
+      "description": "Daily POS shift cash reconciliation and settlement record",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "shiftNo": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "storeId": { "type": "string", "enum": ["HQ", "BRANCH_A", "BRANCH_B", "BRANCH_C"] },
+        "expectedDrawerCash": { "type": "number" },
+        "actualCountedCash": { "type": "number" }
+      },
+      "required": ["id", "shiftNo", "storeId", "expectedDrawerCash", "actualCountedCash"]
+    },
+    "InventoryTx": {
+      "title": "InventoryTx",
+      "description": "Immutable inventory movement ledger transaction",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "docNo": { "type": "string", "maxLength": 64 },
+        "storeId": { "type": "string", "enum": ["HQ", "BRANCH_A", "BRANCH_B", "BRANCH_C"] },
+        "productId": { "type": "string", "maxLength": 128 },
+        "type": { "type": "string", "maxLength": 32 },
+        "timestamp": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "storeId", "type", "timestamp"]
+    },
+    "Transfer": {
+      "title": "Transfer",
+      "description": "Store-to-store scratch ticket transfer dispatch",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "transferNo": { "type": "string", "maxLength": 64 },
+        "sourceStore": { "type": "string", "enum": ["HQ", "BRANCH_A", "BRANCH_B", "BRANCH_C"] },
+        "targetStore": { "type": "string", "enum": ["HQ", "BRANCH_A", "BRANCH_B", "BRANCH_C"] },
+        "status": { "type": "string", "maxLength": 32 }
+      },
+      "required": ["id", "transferNo", "sourceStore", "targetStore", "status"]
+    },
+    "PurchaseOrder": {
+      "title": "PurchaseOrder",
+      "description": "HQ or autonomous branch procurement order from Taiwan Lottery",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "poNumber": { "type": "string", "maxLength": 64 },
+        "targetStore": { "type": "string", "enum": ["HQ", "BRANCH_A", "BRANCH_B", "BRANCH_C"] },
+        "status": { "type": "string", "maxLength": 32 },
+        "totalBooks": { "type": "number" }
+      },
+      "required": ["id", "poNumber", "status"]
+    },
+    "StockAdjustment": {
+      "title": "StockAdjustment",
+      "description": "Authorized store inventory adjustment record",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeId": { "type": "string", "enum": ["HQ", "BRANCH_A", "BRANCH_B", "BRANCH_C"] },
+        "reason": { "type": "string", "maxLength": 512 },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "storeId"]
+    },
+    "StocktakeSession": {
+      "title": "StocktakeSession",
+      "description": "Physical stocktake snapshot session per store for inventory discrepancy audit",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sessionNumber": { "type": "string", "maxLength": 64 },
+        "storeId": { "type": "string", "enum": ["HQ", "BRANCH_A", "BRANCH_B", "BRANCH_C"] },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "status": { "type": "string", "maxLength": 32 }
+      },
+      "required": ["id", "storeId", "status"]
+    },
+    "OfflineQueueItem": {
+      "title": "OfflineQueueItem",
+      "description": "Queued offline POS mutation awaiting cloud commit",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "type": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable 5-year retention system audit trail log",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "maxLength": 128 },
+        "module": { "type": "string", "maxLength": 64 },
+        "actionType": { "type": "string", "maxLength": 64 },
+        "summary": { "type": "string", "maxLength": 2000 },
+        "timestamp": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "timestamp"]
+    },
+    "LoginLog": {
+      "title": "LoginLog",
+      "description": "Immutable 5-year retention staff login security log",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "maxLength": 128 },
+        "username": { "type": "string", "maxLength": 64 },
+        "storeId": { "type": "string", "enum": ["HQ", "BRANCH_A", "BRANCH_B", "BRANCH_C"] },
+        "status": { "type": "string", "maxLength": 32 }
+      },
+      "required": ["id", "username", "status"]
+    },
+    "StoreSyncDocument": {
+      "title": "StoreSyncDocument",
+      "description": "Multi-store synchronized dataset mirror and immutable archive chunk container",
+      "type": "object",
+      "properties": {
+        "payload": { "type": "object", "description": "Bounded list or map of synchronized store entities" },
+        "updatedAt": { "type": "string", "minLength": 10, "maxLength": 64 },
+        "timestamp": { "type": "number" },
+        "clientId": { "type": "string", "minLength": 3, "maxLength": 128 },
+        "rev": { "type": "number" },
+        "version": { "type": "number" }
+      },
+      "required": ["payload", "updatedAt", "clientId"]
+    },
+    "AtomicCounter": {
+      "title": "AtomicCounter",
+      "description": "Distributed atomic sequence counter document",
+      "type": "object",
+      "properties": {
+        "value": { "type": "number" },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["value"]
+    },
+    "IdempotencyOp": {
+      "title": "IdempotencyOp",
+      "description": "Write-once durable transaction idempotency record with SHA-256 payload digest",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "opKey": { "type": "string", "maxLength": 256 },
+        "token": { "type": "string", "maxLength": 160 },
+        "orgId": { "type": "string", "maxLength": 64 },
+        "storeId": { "type": "string", "maxLength": 32 },
+        "opType": { "type": "string", "maxLength": 64 },
+        "digest": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "version": { "type": "number" },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "opKey", "token", "digest", "createdAt"]
+    },
+    "CommittedSyncEvent": {
+      "title": "CommittedSyncEvent",
+      "description": "Write-once authoritative committed sync event for cross-instance SSE replay",
+      "type": "object",
+      "properties": {
+        "eventId": { "type": "string", "minLength": 4, "maxLength": 128 },
+        "eventSeq": { "type": "number" },
+        "type": { "type": "string", "maxLength": 64 },
+        "version": { "type": "number" },
+        "storeId": { "type": "string", "maxLength": 32 },
+        "digest": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "committedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["eventId", "eventSeq", "type", "version", "committedAt"]
+    },
+    "ConnectionProbe": {
+      "title": "ConnectionProbe",
+      "description": "Read-only connectivity probe document",
+      "type": "object",
+      "properties": {
+        "ok": { "type": "boolean" }
+      }
+    }
+  },
+  "firestore": {
+    "/users/{uid}": { "schema": "User", "description": "Authenticated user profiles with isolated PII" },
+    "/admins/{uid}": { "schema": "AdminRole", "description": "Trusted admin UID registry" },
+    "/scratch_lottery_store/{docKey}": { "schema": "StoreSyncDocument", "description": "Allowlisted multi-store sync mirrors and archive chunks" },
+    "/scratch_products_v1/{docId}": { "schema": "Product", "description": "Normalized multi-store scratch products with atomic stock counters" },
+    "/scratch_sales_v1/{docId}": { "schema": "Sale", "description": "Normalized store POS sales transactions" },
+    "/scratch_shift_handovers_v1/{docId}": { "schema": "ShiftHandover", "description": "Normalized daily shift cash reconciliation records" },
+    "/scratch_inventory_tx_v1/{docId}": { "schema": "InventoryTx", "description": "Normalized immutable inventory ledger movements" },
+    "/scratch_pos_v1/{docId}": { "schema": "PurchaseOrder", "description": "Normalized store purchase orders (legacy alias)" },
+    "/scratch_purchase_orders_v1/{docId}": { "schema": "PurchaseOrder", "description": "Normalized HQ and autonomous branch purchase orders" },
+    "/scratch_transfers_v1/{docId}": { "schema": "Transfer", "description": "Normalized inter-store inventory transfer orders" },
+    "/scratch_stock_adj_v1/{docId}": { "schema": "StockAdjustment", "description": "Normalized stock adjustment records (legacy alias)" },
+    "/scratch_stock_adjustments_v1/{docId}": { "schema": "StockAdjustment", "description": "Normalized stock adjustment records" },
+    "/scratch_stocktake_v1/{docId}": { "schema": "StocktakeSession", "description": "Normalized store stocktake sessions and physical count baselines" },
+    "/scratch_offline_queue_v1/{docId}": { "schema": "OfflineQueueItem", "description": "Normalized offline outbox records" },
+    "/scratch_idempotency_ops_v1/{opId}": { "schema": "IdempotencyOp", "description": "Write-once durable idempotency operation records" },
+    "/scratch_sync_events_v1/{eventId}": { "schema": "CommittedSyncEvent", "description": "Write-once committed sync event stream for cross-instance replay" },
+    "/scratch_users_v1/{docId}": { "schema": "StaffAccount", "description": "Normalized POS staff accounts (legacy alias)" },
+    "/scratch_accounts_v1/{docId}": { "schema": "StaffAccount", "description": "Normalized POS staff accounts with SHA-256 credential hashes" },
+    "/scratch_audit_logs_v1/{docId}": { "schema": "AuditLog", "description": "Normalized immutable 5-year audit trail records" },
+    "/scratch_login_logs_v1/{docId}": { "schema": "LoginLog", "description": "Normalized immutable 5-year login trail records" },
+    "/products/{productId}": { "schema": "Product", "description": "HQ authenticated product master documents" },
+    "/sales/{saleId}": { "schema": "Sale", "description": "Authenticated sales documents" },
+    "/sales_orders/{saleId}": { "schema": "Sale", "description": "Authenticated sales order documents" },
+    "/inventory_tx/{txId}": { "schema": "InventoryTx", "description": "Authenticated immutable inventory transaction documents" },
+    "/stock_adjustments/{adjId}": { "schema": "StockAdjustment", "description": "Authenticated stock adjustment documents" },
+    "/stocktakes/{stId}": { "schema": "StocktakeSession", "description": "Authenticated stocktake session documents" },
+    "/transfers/{trId}": { "schema": "Transfer", "description": "Authenticated inter-store transfer documents" },
+    "/purchase_orders/{poId}": { "schema": "PurchaseOrder", "description": "Authenticated HQ purchase order documents" },
+    "/audit_logs/{logId}": { "schema": "AuditLog", "description": "Authenticated immutable audit log documents" },
+    "/login_logs/{logId}": { "schema": "LoginLog", "description": "Authenticated immutable login log documents" },
+    "/counters/{counterId}": { "schema": "AtomicCounter", "description": "Authenticated sequence counter documents" },
+    "/test/{testId}": { "schema": "ConnectionProbe", "description": "Connectivity health check endpoint (/test/connection)" }
+  }
+}

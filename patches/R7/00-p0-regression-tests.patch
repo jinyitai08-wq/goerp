@@ -1,0 +1,559 @@
+diff -ruN a/src/__tests__/R7-p0-ops-and-perf-20261221.test.ts b/src/__tests__/R7-p0-ops-and-perf-20261221.test.ts
+--- a/src/__tests__/R7-p0-ops-and-perf-20261221.test.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/__tests__/R7-p0-ops-and-perf-20261221.test.ts	2026-12-21 09:56:10.497304665 +0000
+@@ -0,0 +1,555 @@
++import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
++import {
++  api,
++  CHAOFU_GAP_RECON_SALE_ID,
++  reconcileChaofuGapSaleList
++} from '../services/api';
++import {
++  getSyncStatus,
++  resetAtomicSyncStateForTest,
++  setForceBackendApiForTest,
++  saveCloudDataImmediate,
++  submitAtomicCloudMutation,
++  reconcilePendingAtomicOps
++} from '../services/cloudSync';
++import { ScratchSale } from '../types';
++
++class MemoryStorage implements Storage {
++  private store = new Map<string, string>();
++  public setCalls: Array<{ key: string; value: string }> = [];
++
++  get length(): number {
++    return this.store.size;
++  }
++
++  clear(): void {
++    this.store.clear();
++    this.setCalls = [];
++  }
++
++  getItem(key: string): string | null {
++    return this.store.has(key) ? this.store.get(key)! : null;
++  }
++
++  key(index: number): string | null {
++    return Array.from(this.store.keys())[index] ?? null;
++  }
++
++  removeItem(key: string): void {
++    this.store.delete(key);
++  }
++
++  setItem(key: string, value: string): void {
++    const str = String(value);
++    this.setCalls.push({ key, value: str });
++    this.store.set(key, str);
++  }
++
++  seedRaw(key: string, value: unknown): void {
++    this.store.set(key, typeof value === 'string' ? value : JSON.stringify(value));
++  }
++}
++
++function buildChaofuGapSale(overrides: Partial<ScratchSale> = {}): ScratchSale {
++  const amount = overrides.totalAmount ?? 100;
++  const comm = overrides.totalCommissionProfit ?? Math.round(amount * 0.1);
++  return {
++    id: CHAOFU_GAP_RECON_SALE_ID,
++    saleNo: 'SAL-CHAOFU-GAP-20261202',
++    storeId: 'BRANCH_A',
++    saleDate: '2026-12-02T06:00:00.000Z', // 2026-12-02 14:00 Taipei
++    cashier: '朝富店過渡對帳',
++    paymentMethod: 'cash',
++    status: 'completed',
++    subtotalAmount: amount,
++    discountAmount: 0,
++    totalAmount: amount,
++    totalCommissionProfit: comm,
++    commissionEarned: comm,
++    netCashAmount: amount,
++    netReceivedAmount: amount,
++    items: [
++      {
++        productId: 'scratch-200-7244',
++        gameNo: '5171',
++        name: '門市櫃台零售彙總對帳',
++        denomination: 100,
++        barcode: '5171',
++        saleType: 'single_ticket',
++        qty: Math.max(1, Math.round(amount / 100)),
++        unitPrice: 100,
++        totalAmount: amount
++      }
++    ],
++    ...overrides
++  };
++}
++
++function buildNormalChaofuSale(id: string, amount: number, isoDate = '2026-12-02T03:00:00.000Z'): ScratchSale {
++  const comm = Math.round(amount * 0.1);
++  return {
++    id,
++    saleNo: `SAL-C1-${id}`,
++    storeId: 'BRANCH_A',
++    saleDate: isoDate,
++    cashier: '朝富店員A',
++    paymentMethod: 'cash',
++    status: 'completed',
++    subtotalAmount: amount,
++    discountAmount: 0,
++    totalAmount: amount,
++    totalCommissionProfit: comm,
++    commissionEarned: comm,
++    netCashAmount: amount,
++    netReceivedAmount: amount,
++    items: [
++      {
++        productId: 'scratch-200-6875',
++        gameNo: '5172',
++        name: '(200元)猜拳高手',
++        denomination: 200,
++        barcode: `5172-021891-001`,
++        saleType: 'single_ticket',
++        qty: Math.max(1, Math.round(amount / 200)),
++        unitPrice: 200,
++        totalAmount: amount
++      }
++    ]
++  };
++}
++
++describe('R7 P0 營運修正與同步安全回歸測試 (以 R6 為基準)', () => {
++  let memStorage: MemoryStorage;
++  let origWindow: any;
++  let origLocalStorage: any;
++  let origSessionStorage: any;
++  let origFetch: any;
++
++  beforeEach(() => {
++    memStorage = new MemoryStorage();
++    const sessionMem = new MemoryStorage();
++    origWindow = (globalThis as any).window;
++    origLocalStorage = (globalThis as any).localStorage;
++    origSessionStorage = (globalThis as any).sessionStorage;
++    origFetch = globalThis.fetch;
++
++    (globalThis as any).localStorage = memStorage;
++    (globalThis as any).sessionStorage = sessionMem;
++    (globalThis as any).window = {
++      ...(origWindow || {}),
++      localStorage: memStorage,
++      sessionStorage: sessionMem,
++      location: { origin: 'http://localhost:3000', href: 'http://localhost:3000/', pathname: '/', search: '', hash: '' },
++      navigator: { onLine: true },
++      addEventListener: vi.fn(),
++      removeEventListener: vi.fn(),
++      dispatchEvent: vi.fn()
++    };
++
++    resetAtomicSyncStateForTest();
++    setForceBackendApiForTest(true);
++  });
++
++  afterEach(() => {
++    resetAtomicSyncStateForTest();
++    setForceBackendApiForTest(null);
++    globalThis.fetch = origFetch;
++    if (origWindow === undefined) {
++      delete (globalThis as any).window;
++    } else {
++      (globalThis as any).window = origWindow;
++    }
++    if (origLocalStorage === undefined) {
++      delete (globalThis as any).localStorage;
++    } else {
++      (globalThis as any).localStorage = origLocalStorage;
++    }
++    if (origSessionStorage === undefined) {
++      delete (globalThis as any).sessionStorage;
++    } else {
++      (globalThis as any).sessionStorage = origSessionStorage;
++    }
++    vi.restoreAllMocks();
++  });
++
++  describe('P0-1: 指定差額單 (sale-rec-chaofu-20261202-8100) 讀取零寫入與日結不變', () => {
++    it('五種情境（完整明細、部分明細、離線、重複開頁、已沖正）讀取 getSales 與背景同步均須零本機改帳、零雲端寫入、日結金額不變', async () => {
++      const cloudWriteRequests: Array<{ url: string; method: string; body?: string }> = [];
++      globalThis.fetch = vi.fn(async (input: any, init?: RequestInit) => {
++        const url = String(input);
++        const method = String(init?.method || 'GET').toUpperCase();
++        if (method !== 'GET') {
++          cloudWriteRequests.push({ url, method, body: typeof init?.body === 'string' ? init.body : undefined });
++        }
++        if (url.includes('/api/sync/sales') || url.includes('/api/sync/scratch_sales_v1')) {
++          const currentLocal = JSON.parse(memStorage.getItem('scratch_wms_sales') || '[]');
++          return new Response(
++            JSON.stringify({
++              ok: true,
++              exists: true,
++              storageBackend: 'firestore_shared',
++              timestamp: 1764660000000,
++              payload: currentLocal
++            }),
++            { status: 200, headers: { 'Content-Type': 'application/json' } }
++          );
++        }
++        return new Response(
++          JSON.stringify({ ok: true, exists: false, storageBackend: 'firestore_shared', timestamp: 0, payload: null }),
++          { status: 200, headers: { 'Content-Type': 'application/json' } }
++        );
++      }) as any;
++
++      const scenarios: Array<{
++        name: string;
++        online: boolean;
++        repeatReads: number;
++        runBackgroundSync: boolean;
++        initialSales: ScratchSale[];
++        expectedCashTotal: number;
++        expectedGapAmount: number;
++        expectedGapStatus: 'completed' | 'voided';
++      }> = [
++        {
++          name: '1. 完整明細 (真實明細已達 8,300 元 + 既有差額單 8,100 元並存)',
++          online: true,
++          repeatReads: 1,
++          runBackgroundSync: false,
++          initialSales: [
++            buildNormalChaofuSale('real-1', 5000),
++            buildNormalChaofuSale('real-2', 3300),
++            buildChaofuGapSale({ totalAmount: 8100, subtotalAmount: 8100, netCashAmount: 8100, netReceivedAmount: 8100 })
++          ],
++          expectedCashTotal: 16400,
++          expectedGapAmount: 8100,
++          expectedGapStatus: 'completed'
++        },
++        {
++          name: '2. 部分明細 (僅有差額單 100 元且無其他明細)',
++          online: true,
++          repeatReads: 1,
++          runBackgroundSync: true,
++          initialSales: [buildChaofuGapSale({ totalAmount: 100 })],
++          expectedCashTotal: 100,
++          expectedGapAmount: 100,
++          expectedGapStatus: 'completed'
++        },
++        {
++          name: '3. 離線模式 (斷網下讀取部分明細差額單 100 元)',
++          online: false,
++          repeatReads: 1,
++          runBackgroundSync: false,
++          initialSales: [buildNormalChaofuSale('real-offline-1', 2000), buildChaofuGapSale({ totalAmount: 100 })],
++          expectedCashTotal: 2100,
++          expectedGapAmount: 100,
++          expectedGapStatus: 'completed'
++        },
++        {
++          name: '4. 重複開頁 (連續 5 次開啟銷售頁讀取部分明細差額單 500 元)',
++          online: true,
++          repeatReads: 5,
++          runBackgroundSync: false,
++          initialSales: [buildNormalChaofuSale('real-reopen-1', 1200), buildChaofuGapSale({ totalAmount: 500 })],
++          expectedCashTotal: 1700,
++          expectedGapAmount: 500,
++          expectedGapStatus: 'completed'
++        },
++        {
++          name: '5. 已沖正 (差額單已由人工核准作廢 voided)',
++          online: true,
++          repeatReads: 2,
++          runBackgroundSync: false,
++          initialSales: [
++            buildNormalChaofuSale('real-voided-1', 8300),
++            buildChaofuGapSale({
++              totalAmount: 8100,
++              status: 'voided',
++              voidReason: '主管核對後人工沖正',
++              voidedBy: '總店主管'
++            })
++          ],
++          expectedCashTotal: 8300,
++          expectedGapAmount: 8100,
++          expectedGapStatus: 'voided'
++        }
++      ];
++
++      for (const sc of scenarios) {
++        memStorage.clear();
++        memStorage.seedRaw('scratch_wms_sales', sc.initialSales);
++        memStorage.seedRaw('scratch_wms_products', []);
++        memStorage.seedRaw('scratch_wms_inventory_tx', []);
++        memStorage.seedRaw('scratch_wms_redeemed_tickets', {});
++        memStorage.setCalls = [];
++        cloudWriteRequests.length = 0;
++        (globalThis as any).window.navigator.onLine = sc.online;
++
++        const beforePreview = await api.calculateDailyShiftPreview('BRANCH_A', '2026-12-02', 5000);
++        expect(beforePreview.cashSalesTotal, `${sc.name} - 讀取前日結現金應一致`).toBe(sc.expectedCashTotal);
++
++        let lastReadSales: ScratchSale[] = [];
++        for (let i = 0; i < sc.repeatReads; i++) {
++          lastReadSales = await api.getSales();
++        }
++
++        const salesLocalWritesDuringRead = memStorage.setCalls.filter(c => c.key === 'scratch_wms_sales');
++        expect(salesLocalWritesDuringRead.length, `${sc.name} - getSales 必須零本機寫入`).toBe(0);
++        expect(cloudWriteRequests.length, `${sc.name} - getSales 必須零雲端寫入`).toBe(0);
++
++        const gapRecord = lastReadSales.find(s => s.id === CHAOFU_GAP_RECON_SALE_ID);
++        expect(gapRecord, `${sc.name} - 不得刪除既有差額單`).toBeDefined();
++        expect(gapRecord!.totalAmount, `${sc.name} - 差額單金額不得被自動改寫`).toBe(sc.expectedGapAmount);
++        expect(gapRecord!.status, `${sc.name} - 差額單狀態不得被自動改寫`).toBe(sc.expectedGapStatus);
++
++        if (sc.runBackgroundSync) {
++          cloudWriteRequests.length = 0;
++          await api.syncAllFromCloud(false);
++          const salesCloudPushes = cloudWriteRequests.filter(
++            req => req.url.includes('/api/sync/sales') || req.url.includes('/api/sync/scratch_sales_v1')
++          );
++          expect(salesCloudPushes.length, `${sc.name} - 背景同步不得因局部資料重算並回寫雲端歷史帳款`).toBe(0);
++
++          const storedAfterSync: ScratchSale[] = JSON.parse(memStorage.getItem('scratch_wms_sales') || '[]');
++          const gapAfterSync = storedAfterSync.find(s => s.id === CHAOFU_GAP_RECON_SALE_ID);
++          expect(gapAfterSync?.totalAmount, `${sc.name} - 背景同步後本機差額單金額不得被改寫為 8,300`).toBe(sc.expectedGapAmount);
++        }
++
++        const afterPreview = await api.calculateDailyShiftPreview('BRANCH_A', '2026-12-02', 5000);
++        expect(afterPreview.cashSalesTotal, `${sc.name} - 讀取與同步後日結金額不得改變`).toBe(beforePreview.cashSalesTotal);
++        expect(afterPreview.expectedDrawerCash, `${sc.name} - 應有錢櫃現金不得改變`).toBe(beforePreview.expectedDrawerCash);
++      }
++
++      // 純函式預覽仍保留不刪除既有邏輯，且須支援一次性主管核准有版本與異動前後紀錄的更正程序
++      const previewOnly = reconcileChaofuGapSaleList([buildChaofuGapSale({ totalAmount: 100 })]);
++      expect(previewOnly.changed).toBe(true);
++      expect(previewOnly.sales[0].totalAmount).toBe(8300);
++    });
++  });
++
++  describe('P0-2: 拉取失敗不全量上傳、僅補送有明確 opId 之待傳變更且收到確認後才計數', () => {
++    it('斷網、部分模組失敗與過期版本下拉取失敗時，禁止自動觸發全量上傳 (pushAllToCloud)，庫存不可核實時標記 inventoryVerified=false (待核對)', async () => {
++      memStorage.seedRaw('scratch_wms_sales', [buildNormalChaofuSale('local-sale-1', 200)]);
++      memStorage.seedRaw('scratch_wms_products', [
++        {
++          id: 'scratch-200-6875',
++          gameNo: '5172',
++          name: '(200元)猜拳高手',
++          denomination: 200,
++          ticketsPerBook: 100,
++          bookPrice: 20000,
++          commissionRate: 10,
++          status: 'active',
++          issueDate: '2026-01-01',
++          endDate: '2027-01-01',
++          redeemDeadline: '2027-04-01',
++          booksOnHand: 1,
++          looseTicketsOnHand: 0,
++          storeStock: {
++            HQ: { books: 0, looseTickets: 0 },
++            BRANCH_A: { books: 1, looseTickets: 0 },
++            BRANCH_B: { books: 0, looseTickets: 0 },
++            BRANCH_C: { books: 0, looseTickets: 0 }
++          }
++        }
++      ]);
++
++      const postUrls: string[] = [];
++      let simulateMode: 'offline' | 'partial_products_fail' | 'online_ok' = 'offline';
++
++      globalThis.fetch = vi.fn(async (input: any, init?: RequestInit) => {
++        const url = String(input);
++        const method = String(init?.method || 'GET').toUpperCase();
++        if (method !== 'GET') {
++          postUrls.push(url);
++        }
++        if (simulateMode === 'offline') {
++          throw new Error('NetworkError: Failed to fetch');
++        }
++        if (simulateMode === 'partial_products_fail') {
++          if (url.includes('products')) {
++            return new Response(JSON.stringify({ ok: false, error: 'Upstream timeout' }), {
++              status: 503,
++              headers: { 'Content-Type': 'application/json' }
++            });
++          }
++          return new Response(
++            JSON.stringify({
++              ok: true,
++              exists: true,
++              storageBackend: 'firestore_shared',
++              timestamp: 1764660000000,
++              version: 3,
++              payload: []
++            }),
++            { status: 200, headers: { 'Content-Type': 'application/json' } }
++          );
++        }
++        return new Response(
++          JSON.stringify({
++            ok: true,
++            exists: true,
++            storageBackend: 'firestore_shared',
++            timestamp: 1764665000000,
++            version: 4,
++            payload: []
++          }),
++          { status: 200, headers: { 'Content-Type': 'application/json' } }
++        );
++      }) as any;
++
++      const pushSpy = vi.spyOn(api, 'pushAllToCloud');
++
++      // 1. 完全斷網下拉取失敗
++      const offlineRes: any = await api.syncAllFromCloud(true);
++      expect(offlineRes.ok).toBe(false);
++      expect(offlineRes.inventoryVerified).toBe(false);
++      expect(pushSpy).not.toHaveBeenCalled();
++      expect(postUrls.length).toBe(0);
++
++      // 手動同步流程在同步失敗時同樣不得觸發 pushAllToCloud 全庫覆寫
++      if (typeof (api as any).runSafeManualCloudSync === 'function') {
++        const manualRes = await (api as any).runSafeManualCloudSync();
++        expect(manualRes.ok).toBe(false);
++        expect(pushSpy).not.toHaveBeenCalled();
++        expect(postUrls.length).toBe(0);
++      }
++
++      // 2. 部分模組失敗 (products 503 無法核實庫存)
++      simulateMode = 'partial_products_fail';
++      const partialRes: any = await api.syncAllFromCloud(true);
++      expect(partialRes.ok).toBe(false);
++      expect(partialRes.inventoryVerified).toBe(false);
++      expect(partialRes.moduleResults?.products?.ok).toBe(false);
++      expect(Boolean(partialRes.moduleResults?.products?.error)).toBe(true);
++      expect(pushSpy).not.toHaveBeenCalled();
++    });
++
++    it('pushAllToCloud 在寫入未獲伺服器確認時不得預先累計 pushedCount；待傳佇列恢復連線後只補送明確 opId 且不重複扣庫', async () => {
++      memStorage.seedRaw('scratch_wms_sales', [buildNormalChaofuSale('s-1', 200)]);
++      memStorage.seedRaw('scratch_wms_products', []);
++
++      let allowServerAccept = false;
++      const committedOpIds = new Set<string>();
++      let stockDeductCount = 0;
++
++      globalThis.fetch = vi.fn(async (input: any, init?: RequestInit) => {
++        const url = String(input);
++        const method = String(init?.method || 'GET').toUpperCase();
++        if (url.includes('/api/sync/atomic-mutation') && method === 'POST') {
++          if (!allowServerAccept) {
++            throw new Error('Network unreachable');
++          }
++          const body = JSON.parse(String(init?.body || '{}'));
++          expect(typeof body.opId).toBe('string');
++          expect(body.opId.length).toBeGreaterThan(0);
++          if (!committedOpIds.has(body.opId)) {
++            committedOpIds.add(body.opId);
++            stockDeductCount += 1;
++          }
++          return new Response(
++            JSON.stringify({
++              ok: true,
++              opId: body.opId,
++              version: 11,
++              firestoreConfirmed: true,
++              serverConfirmed: true
++            }),
++            { status: 200, headers: { 'Content-Type': 'application/json' } }
++          );
++        }
++        if (!allowServerAccept) {
++          return new Response(JSON.stringify({ ok: false, error: 'Service Unavailable' }), {
++            status: 503,
++            headers: { 'Content-Type': 'application/json' }
++          });
++        }
++        return new Response(
++          JSON.stringify({ ok: true, storageBackend: 'firestore_shared', timestamp: Date.now() }),
++          { status: 200, headers: { 'Content-Type': 'application/json' } }
++        );
++      }) as any;
++
++      // 伺服器回應 503 時，pushAllToCloud 收到確認數為 0，pushedCount 必須是 0 (不可送出前就累計)
++      const failedPush = await api.pushAllToCloud();
++      expect(failedPush.pushedCount).toBe(0);
++
++      // 離線送出具明確 opId 的原子變更：保留於待傳佇列，confirmedCount 為 0
++      const queued = await submitAtomicCloudMutation({
++        opId: 'op-sale-branch-a-001',
++        storeId: 'BRANCH_A',
++        saleId: 'sale-branch-a-001',
++        stockDeltas: [{ productId: 'scratch-200-6875', storeId: 'BRANCH_A', booksDelta: 0, looseDelta: -1 }],
++        upserts: { scratch_sales_v1: [buildNormalChaofuSale('sale-branch-a-001', 200)] }
++      });
++      expect(queued.outcome).toBe('queued_offline');
++      expect(getSyncStatus().confirmedCount || 0).toBe(0);
++
++      // 恢復連線後重送兩次：只以原 opId 補送，收到確認後才計數，且絕不重複扣庫
++      allowServerAccept = true;
++      const replay1 = await reconcilePendingAtomicOps({ onlyDue: false });
++      expect(replay1.confirmedIds).toContain('op-sale-branch-a-001');
++      expect(getSyncStatus().confirmedCount).toBe(1);
++
++      const replay2 = await reconcilePendingAtomicOps({ onlyDue: false });
++      expect(replay2.confirmedIds.length).toBe(0);
++      expect(stockDeductCount).toBe(1);
++    });
++  });
++
++  describe('P0-3: 同步失敗不更新最後成功時間 (lastAttemptTime 與 lastSuccessTime 分離)', () => {
++    it('同步成功時推進 lastSuccessTime / lastSyncTime；後續同步或寫入失敗時僅更新 lastAttemptTime，絕不覆蓋或推進 lastSuccessTime / lastSyncTime', async () => {
++      let shouldFail = false;
++      globalThis.fetch = vi.fn(async () => {
++        if (shouldFail) {
++          return new Response(JSON.stringify({ ok: false, error: 'Gateway Timeout' }), {
++            status: 504,
++            headers: { 'Content-Type': 'application/json' }
++          });
++        }
++        return new Response(
++          JSON.stringify({
++            ok: true,
++            exists: true,
++            storageBackend: 'firestore_shared',
++            timestamp: 1764660000000,
++            version: 2,
++            payload: []
++          }),
++          { status: 200, headers: { 'Content-Type': 'application/json' } }
++        );
++      }) as any;
++
++      // 第一次同步成功：應記錄 lastSuccessTime 與 lastSyncTime
++      const okSync: any = await api.syncAllFromCloud(true);
++      expect(okSync.ok).toBe(true);
++      const statusAfterSuccess: any = getSyncStatus();
++      expect(statusAfterSuccess.status).toBe('synced');
++      expect(typeof statusAfterSuccess.lastSyncTime).toBe('string');
++      expect(statusAfterSuccess.lastSyncTime.length).toBeGreaterThan(0);
++      expect(statusAfterSuccess.lastSuccessTime).toBe(statusAfterSuccess.lastSyncTime);
++      expect(typeof statusAfterSuccess.lastAttemptTime).toBe('string');
++
++      const frozenSuccessTime = statusAfterSuccess.lastSyncTime;
++      await new Promise(r => setTimeout(r, 1100));
++
++      // 第二次同步失敗 (HTTP 504)：lastAttemptTime 更新，但 lastSyncTime / lastSuccessTime 絕對不可推進！
++      shouldFail = true;
++      const failSync: any = await api.syncAllFromCloud(true);
++      expect(failSync.ok).toBe(false);
++
++      const statusAfterFail: any = getSyncStatus();
++      expect(statusAfterFail.status).toBe('error');
++      expect(statusAfterFail.lastSyncTime).toBe(frozenSuccessTime);
++      expect(statusAfterFail.lastSuccessTime).toBe(frozenSuccessTime);
++      expect(typeof statusAfterFail.lastAttemptTime).toBe('string');
++      expect(statusAfterFail.lastAttemptTime).not.toBe(frozenSuccessTime);
++
++      // 第三次直接寫入失敗 (saveCloudDataImmediate 遭遇 504)：同樣不得偽裝 status='synced' 或推進 lastSyncTime
++      await saveCloudDataImmediate('sales', [buildNormalChaofuSale('s-fail-write', 200)]);
++      const statusAfterFailedWrite: any = getSyncStatus();
++      expect(statusAfterFailedWrite.status).toBe('error');
++      expect(statusAfterFailedWrite.lastSyncTime).toBe(frozenSuccessTime);
++      expect(statusAfterFailedWrite.lastSuccessTime).toBe(frozenSuccessTime);
++    });
++  });
++});

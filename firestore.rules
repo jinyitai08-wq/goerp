@@ -1,0 +1,710 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // =========================================================================
+    // Global Safety Net (Default-Deny Catch-All)
+    // =========================================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // Core Zero-Trust Primitives & Identity Helpers
+    // =========================================================================
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string &&
+             id.size() >= 1 &&
+             id.size() <= 128 &&
+             id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isSignedIn() {
+      return request.auth != null &&
+             request.auth.token.firebase.sign_in_provider != 'anonymous';
+    }
+
+    function isVerifiedSignedIn() {
+      return isSignedIn() &&
+             request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedSignedIn() &&
+             request.auth.token.email == 'jinyitai08@gmail.com';
+    }
+
+    function userDocExists() {
+      return isSignedIn() &&
+             exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function u() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isActiveUser() {
+      return isSignedIn() &&
+             userDocExists() &&
+             (!('isActive' in u()) || u().isActive != false);
+    }
+
+    function isDisabledAuthUser() {
+      return isSignedIn() &&
+             userDocExists() &&
+             ('isActive' in u()) &&
+             u().isActive == false;
+    }
+
+    function isHQ() {
+      return isBootstrappedAdmin() ||
+             (isVerifiedSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid))) ||
+             (isVerifiedSignedIn() && isActiveUser() && u().role in ['admin', 'hq_admin', 'hq_warehouse', 'hq_finance']);
+    }
+
+    function isValidStoreId(s) {
+      return s is string && s in ['HQ', 'BRANCH_A', 'BRANCH_B', 'BRANCH_C'];
+    }
+
+    // P0-04: 嚴格分店隔離，禁止未設定 storeId 之帳號繞過分店檢核
+    function isAuthorizedForStore(targetStoreId) {
+      return isHQ() ||
+             (
+               isActiveUser() &&
+               'storeId' in u() &&
+               isValidStoreId(u().storeId) &&
+               (u().storeId == 'HQ' || u().storeId == targetStoreId)
+             );
+    }
+
+    // P0-04: 強制所有業務資料存取皆須已登入、帳號啟用中且具備該門市授權（全面移除未登入放行）
+    function isStoreAllowedWhenSignedIn(targetStoreId) {
+      return isSignedIn() &&
+             isActiveUser() &&
+             !isDisabledAuthUser() &&
+             isAuthorizedForStore(targetStoreId);
+    }
+
+    // =========================================================================
+    // Allowlisted Multi-Store Mirror & Immutable Archive Chunk Helpers
+    // =========================================================================
+    function isArchiveChunkDocKey(docKey) {
+      return docKey is string &&
+             docKey.size() <= 128 &&
+             docKey.matches('^scratch_[a-z0-9_]+_v1__arc_[0-9]{10,16}_[0-9]{1,4}_[a-zA-Z0-9]{2,16}$');
+    }
+
+    function isSensitiveMirrorDocKey(docKey) {
+      return docKey is string &&
+             docKey in [
+               'accounts', 'scratch_accounts_v1', 'scratch_users_v1',
+               'login_logs', 'scratch_login_logs_v1',
+               'hq_config', 'scratch_hq_config_v1',
+               'bank_statements', 'scratch_bank_statements_v1',
+               'dr_backups', 'scratch_dr_backups_v1'
+             ];
+    }
+
+    function isKnownMirrorDocKey(docKey) {
+      return docKey is string &&
+             docKey.size() <= 64 &&
+             docKey in [
+               'products', 'scratch_products_v1',
+               'purchase_orders', 'scratch_purchase_orders_v1', 'scratch_pos_v1',
+               'transfers', 'scratch_transfers_v1',
+               'sales', 'scratch_sales_v1',
+               'shift_handovers', 'scratch_shift_handovers_v1',
+               'stocktake', 'scratch_stocktake_v1',
+               'offline_queue', 'scratch_offline_queue_v1',
+               'accounts', 'scratch_accounts_v1', 'scratch_users_v1',
+               'inventory_tx', 'scratch_inventory_tx_v1',
+               'stock_adjustments', 'scratch_stock_adjustments_v1', 'scratch_stock_adj_v1',
+               'audit_logs', 'scratch_audit_logs_v1',
+               'login_logs', 'scratch_login_logs_v1',
+               'hq_config', 'scratch_hq_config_v1',
+               'sold_tickets', 'scratch_sold_tickets_v1',
+               'redeemed_tickets', 'scratch_redeemed_tickets_v1',
+               'bank_statements', 'scratch_bank_statements_v1',
+               'dr_backups', 'scratch_dr_backups_v1',
+               'deleted_product_ids', 'scratch_deleted_product_ids_v1',
+               'ft6800_scan_logs', 'scratch_ft6800_scan_logs_v1',
+               'workstation_devices', 'scratch_workstation_devices_v1',
+               'scratch_sync_meta_v1',
+               'scratch_sync_events_v1',
+               'scratch_atomic_counters_v1',
+               'scratch_dm_locks_v1'
+             ];
+    }
+
+    function isAllowedStoreDocKey(docKey) {
+      return isKnownMirrorDocKey(docKey) || isArchiveChunkDocKey(docKey);
+    }
+
+    function isValidBoundedPayloadField(p) {
+      return (p is list && p.size() <= 1500) ||
+             (p is map && p.keys().size() <= 500);
+    }
+
+    function isValidStringListWithMax(arr, maxCount, maxElemLen) {
+      return arr is list &&
+             arr.size() <= maxCount &&
+             (arr.size() == 0 || (arr[0] is string && arr[0].size() <= maxElemLen));
+    }
+
+    function isValidStorePayload(data) {
+      return isSignedIn() &&
+             isActiveUser() &&
+             !isDisabledAuthUser() &&
+             data is map &&
+             data.keys().hasAll(['payload', 'updatedAt', 'clientId']) &&
+             data.keys().hasOnly([
+               'payload',
+               'updatedAt',
+               'timestamp',
+               'clientId',
+               'removed',
+               'archives',
+               'clearedAt',
+               'ops',
+               'rev',
+               'version',
+               'updatedBy'
+             ]) &&
+             isValidBoundedPayloadField(data.payload) &&
+             data.updatedAt is string && data.updatedAt.size() >= 10 && data.updatedAt.size() <= 64 &&
+             data.clientId is string && data.clientId.size() >= 3 && data.clientId.size() <= 128 &&
+             (!('timestamp' in data) || (data.timestamp is number && data.timestamp >= 0)) &&
+             (!('clearedAt' in data) || (data.clearedAt is number && data.clearedAt >= 0)) &&
+             (!('rev' in data) || (data.rev is number && data.rev >= 0)) &&
+             (!('version' in data) || (data.version is number && data.version >= 0)) &&
+             (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 128)) &&
+             (!('archives' in data) || isValidStringListWithMax(data.archives, 250, 128)) &&
+             (!('removed' in data) || isValidStringListWithMax(data.removed, 3500, 160)) &&
+             (!('ops' in data) || isValidStringListWithMax(data.ops, 500, 160));
+    }
+
+    function isValidIdempotencyOpDoc(data, opId) {
+      return data is map &&
+             data.keys().hasAll(['id', 'opKey', 'token', 'digest', 'createdAt']) &&
+             data.keys().hasOnly([
+               'id',
+               'opKey',
+               'token',
+               'orgId',
+               'storeId',
+               'opType',
+               'digest',
+               'version',
+               'lastUpdated',
+               'createdAt',
+               'updatedProducts',
+               'clientId'
+             ]) &&
+             data.id == opId &&
+             data.opKey is string && data.opKey.size() >= 1 && data.opKey.size() <= 256 &&
+             data.token is string && data.token.size() >= 1 && data.token.size() <= 160 &&
+             data.digest is string && data.digest.matches('^[a-f0-9]{64}$') &&
+             data.createdAt is string && data.createdAt.size() >= 10 && data.createdAt.size() <= 64 &&
+             (!('orgId' in data) || (data.orgId is string && data.orgId.size() >= 1 && data.orgId.size() <= 64)) &&
+             (!('storeId' in data) || data.storeId == 'global' || isValidStoreId(data.storeId)) &&
+             (!('opType' in data) || (data.opType is string && data.opType.size() >= 1 && data.opType.size() <= 64)) &&
+             (!('version' in data) || (data.version is number && data.version >= 0)) &&
+             (!('lastUpdated' in data) || (data.lastUpdated is string && data.lastUpdated.size() <= 64)) &&
+             (!('clientId' in data) || (data.clientId is string && data.clientId.size() >= 3 && data.clientId.size() <= 128)) &&
+             (!('updatedProducts' in data) || (data.updatedProducts is list && data.updatedProducts.size() <= 100));
+    }
+
+    function isValidCommittedSyncEventDoc(data, eventId) {
+      return data is map &&
+             data.keys().hasAll(['eventId', 'eventSeq', 'type', 'version', 'committedAt']) &&
+             data.keys().size() <= 24 &&
+             data.eventId == eventId &&
+             data.eventSeq is number && data.eventSeq >= 1 &&
+             data.type is string && data.type.size() >= 1 && data.type.size() <= 64 &&
+             data.version is number && data.version >= 0 &&
+             data.committedAt is string && data.committedAt.size() >= 10 && data.committedAt.size() <= 64 &&
+             (!('storeId' in data) || isValidStoreId(data.storeId)) &&
+             (!('digest' in data) || (data.digest is string && data.digest.matches('^[a-f0-9]{64}$')));
+    }
+
+    // =========================================================================
+    // Normalized Entity Validation Blueprints
+    // =========================================================================
+    function isValidNormalizedEnvelope(data, docId) {
+      return data is map &&
+             data.keys().size() >= 1 &&
+             data.keys().size() <= 45 &&
+             (!('id' in data) || (data.id is string && data.id.size() <= 128 && data.id == docId)) &&
+             (!('_clientId' in data) || (data._clientId is string && data._clientId.size() >= 3 && data._clientId.size() <= 128)) &&
+             (!('_updatedAt' in data) || (data._updatedAt is string && data._updatedAt.size() <= 64)) &&
+             (!('_rev' in data) || (data._rev is number && data._rev >= 0));
+    }
+
+    function isNullOrBoundedString(val, maxLen) {
+      return val == null || (val is string && val.size() <= maxLen);
+    }
+
+    function isValidStaffRole(r) {
+      return r is string &&
+             r in ['admin', 'hq_admin', 'hq_warehouse', 'hq_finance', 'branch_manager', 'branch_staff', 'cashier'];
+    }
+
+    function isValidStockBucket(b) {
+      return b is map &&
+             b.keys().hasOnly(['books', 'looseTickets', 'fullBooks']) &&
+             (!('books' in b) || b.books is number) &&
+             (!('looseTickets' in b) || b.looseTickets is number) &&
+             (!('fullBooks' in b) || b.fullBooks is number);
+    }
+
+    function isValidProductDoc(data, docId) {
+      return isValidNormalizedEnvelope(data, docId) &&
+             data.gameNo is string && data.gameNo.size() >= 1 && data.gameNo.size() <= 32 &&
+             (!('name' in data) || (data.name is string && data.name.size() >= 1 && data.name.size() <= 128)) &&
+             data.denomination is number && data.denomination >= 100 && data.denomination <= 10000 &&
+             data.ticketsPerBook is number && data.ticketsPerBook >= 1 && data.ticketsPerBook <= 500 &&
+             (!('stockHQ' in data) || isValidStockBucket(data.stockHQ)) &&
+             (!('stockBranchA' in data) || isValidStockBucket(data.stockBranchA)) &&
+             (!('stockBranchB' in data) || isValidStockBucket(data.stockBranchB)) &&
+             (!('stockBranchC' in data) || isValidStockBucket(data.stockBranchC));
+    }
+
+    function isValidSaleDoc(data, docId) {
+      return isValidNormalizedEnvelope(data, docId) &&
+             data.saleNo is string && data.saleNo.size() >= 1 && data.saleNo.size() <= 64 &&
+             isValidStoreId(data.storeId) &&
+             data.totalAmount is number && data.totalAmount >= 0 && data.totalAmount <= 50000000 &&
+             (!('status' in data) || (data.status is string && data.status in ['completed', 'voided', 'refunded', 'pending'])) &&
+             (!('voidReason' in data) || isNullOrBoundedString(data.voidReason, 512)) &&
+             (!('prizeRedemptionAmount' in data) || data.prizeRedemptionAmount == null || (data.prizeRedemptionAmount is number && data.prizeRedemptionAmount >= 0)) &&
+             (!('items' in data) || (data.items is list && data.items.size() <= 500));
+    }
+
+    function isValidShiftHandoverDoc(data, docId) {
+      return isValidNormalizedEnvelope(data, docId) &&
+             data.shiftNo is string && data.shiftNo.size() >= 1 && data.shiftNo.size() <= 64 &&
+             isValidStoreId(data.storeId) &&
+             data.expectedDrawerCash is number &&
+             data.actualCountedCash is number &&
+             (!('notes' in data) || isNullOrBoundedString(data.notes, 1000));
+    }
+
+    function isValidInventoryTxDoc(data, docId) {
+      return isValidNormalizedEnvelope(data, docId) &&
+             isValidStoreId(data.storeId) &&
+             (!('type' in data) || (data.type is string && data.type.size() <= 32)) &&
+             (!('docNo' in data) || isNullOrBoundedString(data.docNo, 64)) &&
+             (!('barcode' in data) || isNullOrBoundedString(data.barcode, 64)) &&
+             (!('notes' in data) || isNullOrBoundedString(data.notes, 1000));
+    }
+
+    function isValidPurchaseOrderDoc(data, docId) {
+      return isValidNormalizedEnvelope(data, docId) &&
+             (!('poNumber' in data) || isNullOrBoundedString(data.poNumber, 64)) &&
+             (!('targetStore' in data) || isValidStoreId(data.targetStore)) &&
+             (!('notes' in data) || isNullOrBoundedString(data.notes, 1000)) &&
+             (!('items' in data) || (data.items is list && data.items.size() <= 200));
+    }
+
+    function isValidTransferDoc(data, docId) {
+      return isValidNormalizedEnvelope(data, docId) &&
+             (!('transferNo' in data) || isNullOrBoundedString(data.transferNo, 64)) &&
+             (!('sourceStore' in data) || isValidStoreId(data.sourceStore)) &&
+             (!('targetStore' in data) || isValidStoreId(data.targetStore));
+    }
+
+    function isValidStockAdjDoc(data, docId) {
+      return isValidNormalizedEnvelope(data, docId) &&
+             (!('storeId' in data) || isValidStoreId(data.storeId)) &&
+             (!('reason' in data) || isNullOrBoundedString(data.reason, 512));
+    }
+
+    function isValidStocktakeDoc(data, docId) {
+      return isValidNormalizedEnvelope(data, docId) &&
+             (!('storeId' in data) || isValidStoreId(data.storeId)) &&
+             (!('sessionNumber' in data) || isNullOrBoundedString(data.sessionNumber, 64));
+    }
+
+    function isValidStaffAccountDoc(data, docId) {
+      return isValidNormalizedEnvelope(data, docId) &&
+             !('password' in data) &&
+             (!('username' in data) || (data.username is string && data.username.size() >= 1 && data.username.size() <= 64)) &&
+             (!('name' in data) || isNullOrBoundedString(data.name, 128)) &&
+             (!('email' in data) || isNullOrBoundedString(data.email, 160)) &&
+             (!('phone' in data) || isNullOrBoundedString(data.phone, 32)) &&
+             (!('storeId' in data) || isValidStoreId(data.storeId)) &&
+             (!('role' in data) || isValidStaffRole(data.role)) &&
+             (!('isActive' in data) || data.isActive is bool) &&
+             (!('passwordHash' in data) || (data.passwordHash is string && data.passwordHash.size() >= 32 && data.passwordHash.size() <= 128));
+    }
+
+    function isValidAuditOrLoginLogDoc(data, docId) {
+      return isValidNormalizedEnvelope(data, docId) &&
+             (!('summary' in data) || isNullOrBoundedString(data.summary, 2000)) &&
+             (!('detailsBefore' in data) || isNullOrBoundedString(data.detailsBefore, 2000)) &&
+             (!('detailsAfter' in data) || isNullOrBoundedString(data.detailsAfter, 2000)) &&
+             (!('timestamp' in data) || (data.timestamp is string && data.timestamp.size() <= 64));
+    }
+
+    function isValidUserProfileDoc(data, uid) {
+      return data is map &&
+             data.keys().size() <= 30 &&
+             !('password' in data) &&
+             (!('id' in data) || (data.id is string && data.id == uid)) &&
+             (!('username' in data) || isNullOrBoundedString(data.username, 64)) &&
+             (!('name' in data) || isNullOrBoundedString(data.name, 128)) &&
+             (!('email' in data) || isNullOrBoundedString(data.email, 160)) &&
+             (!('phone' in data) || isNullOrBoundedString(data.phone, 32)) &&
+             (!('storeId' in data) || isValidStoreId(data.storeId)) &&
+             (!('role' in data) || isValidStaffRole(data.role)) &&
+             (!('passwordHash' in data) || (data.passwordHash is string && data.passwordHash.size() >= 32 && data.passwordHash.size() <= 128));
+    }
+
+    function isValidCounterDoc(data) {
+      return data is map &&
+             data.keys().hasOnly(['value', 'updatedAt']) &&
+             data.value is number &&
+             (!('updatedAt' in data) || isNullOrBoundedString(data.updatedAt, 64));
+    }
+
+    // =========================================================================
+    // 1. Multi-Store Synchronized Mirror & Immutable Archive Chunks
+    // =========================================================================
+    match /scratch_lottery_store/{docKey} {
+      allow get: if isSignedIn() &&
+                    isActiveUser() &&
+                    !isDisabledAuthUser() &&
+                    isAllowedStoreDocKey(docKey) &&
+                    (!isSensitiveMirrorDocKey(docKey) || isHQ());
+      allow list: if isHQ() && existing() is map;
+      allow create: if isAllowedStoreDocKey(docKey) &&
+                       isValidStorePayload(incoming()) &&
+                       (!isSensitiveMirrorDocKey(docKey) || isHQ());
+      // Archive chunks (*__arc_*) are write-once immutable: only canonical/alias mirror docs can be updated
+      allow update: if isValidStorePayload(incoming()) &&
+                       (!isSensitiveMirrorDocKey(docKey) || isHQ()) &&
+                       isKnownMirrorDocKey(docKey);
+      allow delete: if isAllowedStoreDocKey(docKey) && isHQ();
+    }
+
+    // =========================================================================
+    // 2. Normalized Multi-Store Operational Collections (Zero-Trust Auth + Store Isolation)
+    // =========================================================================
+    match /scratch_products_v1/{docId} {
+      allow get: if isValidId(docId) && isSignedIn() && isActiveUser() && !isDisabledAuthUser();
+      allow create, update: if isValidId(docId) && isSignedIn() && isActiveUser() && !isDisabledAuthUser() && isValidProductDoc(incoming(), docId);
+      allow delete: if isValidId(docId) && isHQ();
+    }
+
+    match /scratch_sales_v1/{docId} {
+      allow get: if isValidId(docId) && 'storeId' in existing() && isStoreAllowedWhenSignedIn(existing().storeId);
+      allow create: if isValidId(docId) && isValidSaleDoc(incoming(), docId) && isStoreAllowedWhenSignedIn(incoming().storeId);
+      allow update: if isValidId(docId) &&
+                       isValidSaleDoc(incoming(), docId) &&
+                       isStoreAllowedWhenSignedIn(incoming().storeId) &&
+                       ('storeId' in existing() && (incoming().storeId == existing().storeId || isHQ())) &&
+                       (
+                         !('status' in existing()) ||
+                         existing().status != 'voided' ||
+                         isHQ() ||
+                         (incoming().status == 'voided' && incoming().totalAmount == existing().totalAmount)
+                       );
+      allow delete: if isValidId(docId) && isHQ();
+    }
+
+    match /scratch_shift_handovers_v1/{docId} {
+      allow get: if isValidId(docId) && 'storeId' in existing() && isStoreAllowedWhenSignedIn(existing().storeId);
+      allow create: if isValidId(docId) && isValidShiftHandoverDoc(incoming(), docId) && isStoreAllowedWhenSignedIn(incoming().storeId);
+      allow update: if isValidId(docId) &&
+                       isValidShiftHandoverDoc(incoming(), docId) &&
+                       isStoreAllowedWhenSignedIn(incoming().storeId) &&
+                       ('storeId' in existing() && (incoming().storeId == existing().storeId || isHQ()));
+      allow delete: if isValidId(docId) && isHQ();
+    }
+
+    match /scratch_inventory_tx_v1/{docId} {
+      allow get: if isValidId(docId) && 'storeId' in existing() && isStoreAllowedWhenSignedIn(existing().storeId);
+      allow create: if isValidId(docId) && isValidInventoryTxDoc(incoming(), docId) && isStoreAllowedWhenSignedIn(incoming().storeId);
+      allow update: if isValidId(docId) &&
+                       isValidInventoryTxDoc(incoming(), docId) &&
+                       isStoreAllowedWhenSignedIn(incoming().storeId) &&
+                       ('storeId' in existing() && incoming().storeId == existing().storeId) &&
+                       (!('type' in existing()) || incoming().type == existing().type);
+      allow delete: if false;
+    }
+
+    match /scratch_pos_v1/{docId} {
+      allow get: if isValidId(docId) && (isHQ() || ('targetStore' in existing() && isStoreAllowedWhenSignedIn(existing().targetStore)));
+      allow create, update: if isValidId(docId) &&
+                               isValidPurchaseOrderDoc(incoming(), docId) &&
+                               (isHQ() || ('targetStore' in incoming() && isStoreAllowedWhenSignedIn(incoming().targetStore)));
+      allow delete: if isValidId(docId) && isHQ();
+    }
+
+    match /scratch_purchase_orders_v1/{docId} {
+      allow get: if isValidId(docId) && (isHQ() || ('targetStore' in existing() && isStoreAllowedWhenSignedIn(existing().targetStore)));
+      allow create, update: if isValidId(docId) &&
+                               isValidPurchaseOrderDoc(incoming(), docId) &&
+                               (isHQ() || ('targetStore' in incoming() && isStoreAllowedWhenSignedIn(incoming().targetStore)));
+      allow delete: if isValidId(docId) && isHQ();
+    }
+
+    match /scratch_transfers_v1/{docId} {
+      allow get: if isValidId(docId) &&
+                    (
+                      isHQ() ||
+                      ('sourceStore' in existing() && isStoreAllowedWhenSignedIn(existing().sourceStore)) ||
+                      ('targetStore' in existing() && isStoreAllowedWhenSignedIn(existing().targetStore))
+                    );
+      allow create: if isValidId(docId) &&
+                       isValidTransferDoc(incoming(), docId) &&
+                       (isHQ() || ('sourceStore' in incoming() && isStoreAllowedWhenSignedIn(incoming().sourceStore)));
+      allow update: if isValidId(docId) &&
+                       isValidTransferDoc(incoming(), docId) &&
+                       (
+                         isHQ() ||
+                         ('sourceStore' in existing() && isStoreAllowedWhenSignedIn(existing().sourceStore)) ||
+                         ('targetStore' in existing() && isStoreAllowedWhenSignedIn(existing().targetStore))
+                       );
+      allow delete: if isValidId(docId) && isHQ();
+    }
+
+    match /scratch_stock_adj_v1/{docId} {
+      allow get: if isValidId(docId) && (isHQ() || ('storeId' in existing() && isStoreAllowedWhenSignedIn(existing().storeId)));
+      allow create, update: if isValidId(docId) &&
+                               isValidStockAdjDoc(incoming(), docId) &&
+                               (isHQ() || ('storeId' in incoming() && isStoreAllowedWhenSignedIn(incoming().storeId)));
+      allow delete: if isValidId(docId) && isHQ();
+    }
+
+    match /scratch_stock_adjustments_v1/{docId} {
+      allow get: if isValidId(docId) && (isHQ() || ('storeId' in existing() && isStoreAllowedWhenSignedIn(existing().storeId)));
+      allow create, update: if isValidId(docId) &&
+                               isValidStockAdjDoc(incoming(), docId) &&
+                               (isHQ() || ('storeId' in incoming() && isStoreAllowedWhenSignedIn(incoming().storeId)));
+      allow delete: if isValidId(docId) && isHQ();
+    }
+
+    match /scratch_stocktake_v1/{docId} {
+      allow get: if isValidId(docId) && (isHQ() || ('storeId' in existing() && isStoreAllowedWhenSignedIn(existing().storeId)));
+      allow create, update: if isValidId(docId) &&
+                               isValidStocktakeDoc(incoming(), docId) &&
+                               (isHQ() || ('storeId' in incoming() && isStoreAllowedWhenSignedIn(incoming().storeId)));
+      allow delete: if isValidId(docId) && isHQ();
+    }
+
+    match /scratch_offline_queue_v1/{docId} {
+      allow get: if isValidId(docId) && isSignedIn() && isActiveUser() && (isHQ() || ('storeId' in existing() && isAuthorizedForStore(existing().storeId)));
+      allow create, update: if isValidId(docId) &&
+                               isSignedIn() &&
+                               isActiveUser() &&
+                               isValidNormalizedEnvelope(incoming(), docId) &&
+                               (isHQ() || ('storeId' in incoming() && isAuthorizedForStore(incoming().storeId)));
+      allow delete: if isValidId(docId) && isHQ();
+    }
+
+    // Durable write-once idempotency records (P0-03): strict allowlist, SHA-256 hex digest, no listing, authenticated + store-scoped
+    match /scratch_idempotency_ops_v1/{opId} {
+      allow get: if isValidId(opId) && isSignedIn() && isActiveUser() && !isDisabledAuthUser();
+      allow list: if false;
+      allow create: if isValidId(opId) &&
+                       isSignedIn() &&
+                       isActiveUser() &&
+                       !isDisabledAuthUser() &&
+                       isValidIdempotencyOpDoc(incoming(), opId) &&
+                       (isHQ() || ('storeId' in incoming() && incoming().storeId != 'global' && isAuthorizedForStore(incoming().storeId)));
+      allow update, delete: if false;
+    }
+
+    // P0-05: Write-once authoritative committed sync events for cross-instance SSE replay
+    match /scratch_sync_events_v1/{eventId} {
+      allow get: if isValidId(eventId) &&
+                    isSignedIn() &&
+                    isActiveUser() &&
+                    !isDisabledAuthUser() &&
+                    (isHQ() || ('storeId' in existing() && isAuthorizedForStore(existing().storeId)));
+      allow list: if isHQ();
+      allow create: if isValidId(eventId) &&
+                       isSignedIn() &&
+                       isActiveUser() &&
+                       !isDisabledAuthUser() &&
+                       isValidCommittedSyncEventDoc(incoming(), eventId) &&
+                       (isHQ() || ('storeId' in incoming() && isAuthorizedForStore(incoming().storeId)));
+      allow update, delete: if false;
+    }
+
+    // P0-04: Staff account collections restricted to HQ (or self-read only), strictly blocking listing & privilege escalation
+    match /scratch_users_v1/{docId} {
+      allow get: if isValidId(docId) && isSignedIn() && isActiveUser() && !isDisabledAuthUser() && (isHQ() || isOwner(docId));
+      allow list: if false;
+      allow create: if isValidId(docId) && isHQ() && isValidStaffAccountDoc(incoming(), docId);
+      allow update: if isValidId(docId) && isHQ() && isValidStaffAccountDoc(incoming(), docId);
+      allow delete: if isValidId(docId) && isHQ();
+    }
+
+    match /scratch_accounts_v1/{docId} {
+      allow get: if isValidId(docId) && isSignedIn() && isActiveUser() && !isDisabledAuthUser() && (isHQ() || isOwner(docId));
+      allow list: if false;
+      allow create: if isValidId(docId) && isHQ() && isValidStaffAccountDoc(incoming(), docId);
+      allow update: if isValidId(docId) && isHQ() && isValidStaffAccountDoc(incoming(), docId);
+      allow delete: if false;
+    }
+
+    // =========================================================================
+    // 3. PII-Isolated Firebase Auth User Profiles & Admin Registry
+    // =========================================================================
+    match /admins/{uid} {
+      allow get: if isValidId(uid) && isSignedIn() && isActiveUser() && !isDisabledAuthUser() && (isOwner(uid) || isHQ());
+      allow create, update: if isValidId(uid) && isHQ() && incoming() is map && incoming().keys().size() <= 10;
+      allow delete: if isValidId(uid) && isHQ();
+    }
+
+    match /users/{uid} {
+      allow get: if isValidId(uid) && isSignedIn() && !isDisabledAuthUser() && (isOwner(uid) || isHQ());
+      allow create: if isValidId(uid) &&
+                       isSignedIn() &&
+                       !isDisabledAuthUser() &&
+                       isValidUserProfileDoc(incoming(), uid) &&
+                       (
+                         isHQ() ||
+                         (
+                           isOwner(uid) &&
+                           (!('role' in incoming()) || incoming().role in ['branch_manager', 'branch_staff', 'cashier']) &&
+                           (!('isActive' in incoming()) || incoming().isActive == true)
+                         )
+                       );
+      allow update: if isValidId(uid) &&
+                       isSignedIn() &&
+                       isActiveUser() &&
+                       !isDisabledAuthUser() &&
+                       isValidUserProfileDoc(incoming(), uid) &&
+                       (
+                         isHQ() ||
+                         (
+                           isOwner(uid) &&
+                           (!('role' in incoming()) || ('role' in existing() && incoming().role == existing().role)) &&
+                           (!('storeId' in incoming()) || ('storeId' in existing() && incoming().storeId == existing().storeId)) &&
+                           (!('isActive' in incoming()) || ('isActive' in existing() && incoming().isActive == existing().isActive))
+                         )
+                       );
+      allow delete: if isValidId(uid) && isHQ();
+    }
+
+    // =========================================================================
+    // 4. Statutory 5-Year Tamper-Proof Audit & Login Trails
+    // =========================================================================
+    match /scratch_audit_logs_v1/{docId} {
+      allow get: if isValidId(docId) && isSignedIn() && isActiveUser() && (isHQ() || ('storeId' in existing() && isAuthorizedForStore(existing().storeId)));
+      allow create: if isValidId(docId) && isSignedIn() && isActiveUser() && isValidAuditOrLoginLogDoc(incoming(), docId);
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    match /scratch_login_logs_v1/{docId} {
+      allow get: if isValidId(docId) && isHQ();
+      allow list: if false;
+      allow create: if isValidId(docId) && isSignedIn() && isActiveUser() && isValidAuditOrLoginLogDoc(incoming(), docId);
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // =========================================================================
+    // 5. Authenticated HQ / Direct Collections
+    // =========================================================================
+    match /products/{productId} {
+      allow get: if isValidId(productId) && isVerifiedSignedIn() && isActiveUser() && !isDisabledAuthUser();
+      allow create, update: if isValidId(productId) && isHQ() && isValidProductDoc(incoming(), productId);
+      allow delete: if isValidId(productId) && isHQ();
+    }
+
+    match /sales/{saleId} {
+      allow get: if isValidId(saleId) && isVerifiedSignedIn() && isActiveUser() && !isDisabledAuthUser() && 'storeId' in existing() && isAuthorizedForStore(existing().storeId);
+      allow create: if isValidId(saleId) && isVerifiedSignedIn() && isActiveUser() && !isDisabledAuthUser() && isValidSaleDoc(incoming(), saleId) && isAuthorizedForStore(incoming().storeId);
+      allow update: if isValidId(saleId) && isHQ() && isValidSaleDoc(incoming(), saleId);
+      allow delete: if isValidId(saleId) && isHQ();
+    }
+
+    match /sales_orders/{saleId} {
+      allow get: if isValidId(saleId) && isVerifiedSignedIn() && isActiveUser() && !isDisabledAuthUser() && 'storeId' in existing() && isAuthorizedForStore(existing().storeId);
+      allow create: if isValidId(saleId) && isVerifiedSignedIn() && isActiveUser() && !isDisabledAuthUser() && isValidSaleDoc(incoming(), saleId) && isAuthorizedForStore(incoming().storeId);
+      allow update: if isValidId(saleId) && isHQ() && isValidSaleDoc(incoming(), saleId);
+      allow delete: if isValidId(saleId) && isHQ();
+    }
+
+    match /inventory_tx/{txId} {
+      allow get: if isValidId(txId) && isVerifiedSignedIn() && isActiveUser() && !isDisabledAuthUser() && 'storeId' in existing() && isAuthorizedForStore(existing().storeId);
+      allow create: if isValidId(txId) && isVerifiedSignedIn() && isActiveUser() && !isDisabledAuthUser() && isValidInventoryTxDoc(incoming(), txId) && isAuthorizedForStore(incoming().storeId);
+      allow update, delete: if false;
+    }
+
+    match /stock_adjustments/{adjId} {
+      allow get: if isValidId(adjId) && isVerifiedSignedIn() && isActiveUser() && !isDisabledAuthUser() && 'storeId' in existing() && isAuthorizedForStore(existing().storeId);
+      allow create: if isValidId(adjId) && isVerifiedSignedIn() && isActiveUser() && !isDisabledAuthUser() && isValidStockAdjDoc(incoming(), adjId) && 'storeId' in incoming() && isAuthorizedForStore(incoming().storeId);
+      allow update: if isValidId(adjId) && isHQ() && isValidStockAdjDoc(incoming(), adjId);
+      allow delete: if isValidId(adjId) && isHQ();
+    }
+
+    match /stocktakes/{stId} {
+      allow get: if isValidId(stId) && isVerifiedSignedIn() && isActiveUser() && !isDisabledAuthUser() && 'storeId' in existing() && isAuthorizedForStore(existing().storeId);
+      allow create: if isValidId(stId) && isVerifiedSignedIn() && isActiveUser() && !isDisabledAuthUser() && isValidStocktakeDoc(incoming(), stId) && 'storeId' in incoming() && isAuthorizedForStore(incoming().storeId);
+      allow update: if isValidId(stId) && isHQ() && isValidStocktakeDoc(incoming(), stId);
+      allow delete: if isValidId(stId) && isHQ();
+    }
+
+    match /transfers/{trId} {
+      allow get: if isValidId(trId) && isVerifiedSignedIn() && isActiveUser() &&
+                    (isHQ() || ('sourceStore' in existing() && isAuthorizedForStore(existing().sourceStore)) || ('targetStore' in existing() && isAuthorizedForStore(existing().targetStore)));
+      allow create: if isValidId(trId) && isHQ() && isValidTransferDoc(incoming(), trId);
+      allow update: if isValidId(trId) && isVerifiedSignedIn() && isActiveUser() && isValidTransferDoc(incoming(), trId) &&
+                       (isHQ() || ('targetStore' in existing() && isAuthorizedForStore(existing().targetStore)));
+      allow delete: if isValidId(trId) && isHQ();
+    }
+
+    match /purchase_orders/{poId} {
+      allow get: if isValidId(poId) && isVerifiedSignedIn() && isActiveUser() && (isHQ() || ('targetStore' in existing() && isAuthorizedForStore(existing().targetStore)));
+      allow create, update: if isValidId(poId) && isHQ() && isValidPurchaseOrderDoc(incoming(), poId);
+      allow delete: if isValidId(poId) && isHQ();
+    }
+
+    match /audit_logs/{logId} {
+      allow get: if isValidId(logId) && isVerifiedSignedIn() && isActiveUser() && isHQ();
+      allow create: if isValidId(logId) && isVerifiedSignedIn() && isActiveUser() && isValidAuditOrLoginLogDoc(incoming(), logId);
+      allow update, delete: if false;
+    }
+
+    match /login_logs/{logId} {
+      allow get: if isValidId(logId) && isHQ();
+      allow create: if isValidId(logId) && isVerifiedSignedIn() && isActiveUser() && isValidAuditOrLoginLogDoc(incoming(), logId);
+      allow update, delete: if false;
+    }
+
+    match /counters/{counterId} {
+      allow get: if isValidId(counterId) && isVerifiedSignedIn() && isActiveUser();
+      allow create, update: if isValidId(counterId) &&
+                               isVerifiedSignedIn() &&
+                               isActiveUser() &&
+                               isValidCounterDoc(incoming());
+      allow delete: if isValidId(counterId) && isHQ();
+    }
+
+    // =========================================================================
+    // 6. Connection Probe (/test/connection ONLY — no open wildcard read!)
+    // =========================================================================
+    match /test/{testId} {
+      allow get: if isValidId(testId) && testId == 'connection';
+      allow write: if false;
+    }
+  }
+}

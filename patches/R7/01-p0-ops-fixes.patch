@@ -1,0 +1,1363 @@
+--- a/server.ts	2026-12-21 09:55:41.989007325 +0000
++++ b/server.ts	2026-12-21 09:08:46.210089029 +0000
+@@ -1688,7 +1688,7 @@
+         contents: prompt,
+         config: {
+           thinkingConfig: {
+-            thinkingLevel: (ThinkingLevel as any)?.XHIGH ?? ThinkingLevel.HIGH
++            thinkingLevel: ThinkingLevel.HIGH
+           }
+         }
+       });
+diff -ruN a/src/App.tsx b/src/App.tsx
+--- a/src/App.tsx	2026-12-21 09:55:41.988932416 +0000
++++ b/src/App.tsx	2026-12-21 09:55:41.933130362 +0000
+@@ -210,9 +210,11 @@
+         setIsAuthChecking(false);
+ 
+         // 先向 Firebase 雲端資料庫拉取/對齊最新狀態，再載入畫面資料，避免本機預設值覆蓋另一端 (Preview / 正式網頁) 的最新異動
++        let initialSyncOk = false;
+         try {
+           setIsCloudSyncing(true);
+-          await api.syncAllFromCloud();
++          const syncRes = await api.syncAllFromCloud();
++          initialSyncOk = syncRes.ok;
+         } catch (e) {
+           console.warn('Initial cloud sync error:', e);
+         } finally {
+@@ -221,7 +223,10 @@
+ 
+         if (isMounted) {
+           await loadData();
+-          setCloudLastSynced(formatTaipeiTimeOnly());
++          const latestStatus = api.getCloudSyncStatus();
++          if (initialSyncOk && latestStatus.status === 'synced' && latestStatus.lastSyncTime) {
++            setCloudLastSynced(latestStatus.lastSyncTime);
++          }
+         }
+       } else {
+         setCurrentUser(null);
+@@ -267,7 +272,10 @@
+         const res = await api.syncAllFromCloud();
+         if (isMounted && res.syncedCount > 0) {
+           await loadData();
+-          setCloudLastSynced(formatTaipeiTimeOnly());
++        }
++        const latestStatus = api.getCloudSyncStatus();
++        if (isMounted && res.ok && latestStatus.status === 'synced' && latestStatus.lastSyncTime) {
++          setCloudLastSynced(latestStatus.lastSyncTime);
+         }
+       } catch {}
+     };
+@@ -302,16 +310,16 @@
+     }
+   }, [currentUser?.storeId]);
+ 
+-  // 手動觸發雲端同步與雙向時間戳對齊 (Preview ↔ 正式網頁系統)
++  // 手動觸發雲端同步與雙向時間戳對齊 (拉取失敗時僅保留本機具明確 opId 之待傳變更並退避重試，禁止以全庫推送作自動補救)
+   const handleManualCloudSync = async () => {
+     setIsCloudSyncing(true);
+     try {
+-      await api.syncAllFromCloud(true);
+-      if (api.getCloudSyncStatus().status === 'error') {
+-        await api.pushAllToCloud();
+-      }
++      const syncRes = await api.runSafeManualCloudSync();
+       await loadData();
+-      setCloudLastSynced(formatTaipeiTimeOnly());
++      const latestStatus = api.getCloudSyncStatus();
++      if (syncRes.ok && latestStatus.status === 'synced' && latestStatus.lastSyncTime) {
++        setCloudLastSynced(latestStatus.lastSyncTime);
++      }
+     } catch (e) {
+       console.error('Manual cloud sync failed:', e);
+     } finally {
+diff -ruN a/src/services/api.ts b/src/services/api.ts
+--- a/src/services/api.ts	2026-12-21 09:56:10.523762182 +0000
++++ b/src/services/api.ts	2026-12-21 09:56:10.554969396 +0000
+@@ -1,4 +1,4 @@
+-import { taipeiIso, taipeiOffsetIso, toTaipeiDate, formatTaipeiDateTime, parseTaipeiTimestampMs } from '../utils/taipeiTime';
++import { taipeiIso, taipeiOffsetIso, toTaipeiDate, formatTaipeiDateTime, formatTaipeiTimeOnly, parseTaipeiTimestampMs } from '../utils/taipeiTime';
+ import { 
+   ScratchProduct, 
+   PurchaseOrder, 
+@@ -119,7 +119,10 @@
+   incrementCloudCounterAtomically,
+   subscribeCloudDeltaEvents,
+   setActiveSseScope,
+-  fetchApiNoStore
++  fetchApiNoStore,
++  reconcilePendingAtomicOps,
++  updateCloudSyncMetadata,
++  type ModuleSyncResult
+ } from './cloudSync';
+ import {
+   buildProductBarcodeCache,
+@@ -3078,13 +3081,6 @@
+       changed = true;
+     }
+   }
+-  if (canonical === 'scratch_sales_v1') {
+-    const gapRec = reconcileChaofuGapSaleList(next as ScratchSale[]);
+-    if (gapRec.changed) {
+-      next.splice(0, next.length, ...gapRec.sales);
+-      changed = true;
+-    }
+-  }
+   if (changed) {
+     try {
+       globalThis.localStorage.setItem(storageKey, JSON.stringify(next));
+@@ -3169,6 +3165,33 @@
+   return { changed: false, sales: inputSales };
+ }
+ 
++export const CHAOFU_GAP_ADJUSTMENT_LEDGER_KEY = 'scratch_wms_chaofu_gap_adj_ledger_v1';
++
++export interface ChaofuGapAdjustmentRecord {
++  adjustmentId: string;
++  version: number;
++  targetSaleId: string;
++  approvedBy: string;
++  approvalReason: string;
++  appliedAt: string;
++  beforeSaleSnapshot: ScratchSale;
++  afterSaleSnapshot: ScratchSale;
++}
++
++interface InventoryVerificationRuntimeState {
++  inventoryVerified: boolean;
++  status: 'verified' | 'pending_verification';
++  reason: string | null;
++  updatedAt: string | null;
++}
++
++let inventoryVerificationState: InventoryVerificationRuntimeState = {
++  inventoryVerified: true,
++  status: 'verified',
++  reason: null,
++  updatedAt: null
++};
++
+ if (isBrowserRuntime()) {
+   try {
+     scheduleSaleOutboxFlush(1500);
+@@ -7386,22 +7409,144 @@
+   },
+ 
+   // 4. 門市刮刮樂櫃台銷售 (Retail POS Sales) - 支援分店及總店非管理員/收銀員銷售並依條碼即時扣庫存 (ACID 交易鎖保護)
++  // P0-1: 純讀取查詢嚴禁改寫本機或雲端歷史帳款（含指定差額單 sale-rec-chaofu-20261202-8100）
+   getSales: async (): Promise<ScratchSale[]> => {
+     const raw = getLocalItem<ScratchSale[]>(STORAGE_KEYS.SALES, INITIAL_SALES);
+-    const list = (Array.isArray(raw) ? raw : [])
++    return (Array.isArray(raw) ? raw : [])
+       .filter((s): s is ScratchSale => Boolean(s && typeof s === 'object' && s.id))
+       .map(s => ({
+         ...s,
+         items: Array.isArray(s.items) ? s.items : [],
+         totalAmount: Number.isFinite(Number(s.totalAmount)) ? Number(s.totalAmount) : 0
+       }));
+-    const gapRec = reconcileChaofuGapSaleList(list);
+-    if (gapRec.changed) {
+-      setLocalItem(STORAGE_KEYS.SALES, gapRec.sales, false);
+-      saveCloudDataImmediate('sales', gapRec.sales).catch(() => {});
+-      return gapRec.sales;
++  },
++
++  previewChaofuGapAdjustment: async (): Promise<{
++    exists: boolean;
++    hasProposedChange: boolean;
++    beforeSaleSnapshot: ScratchSale | null;
++    proposedAfterSaleSnapshot: ScratchSale | null;
++    appliedHistory: ChaofuGapAdjustmentRecord[];
++  }> => {
++    const raw = getLocalItem<ScratchSale[]>(STORAGE_KEYS.SALES, INITIAL_SALES);
++    const list = Array.isArray(raw) ? raw : [];
++    const before = list.find(s => s && s.id === CHAOFU_GAP_RECON_SALE_ID) || null;
++    const preview = reconcileChaofuGapSaleList(list);
++    const after = preview.sales.find(s => s && s.id === CHAOFU_GAP_RECON_SALE_ID) || null;
++    const appliedHistory = getLocalItem<ChaofuGapAdjustmentRecord[]>(CHAOFU_GAP_ADJUSTMENT_LEDGER_KEY, []);
++    return {
++      exists: Boolean(before),
++      hasProposedChange: preview.changed,
++      beforeSaleSnapshot: before ? JSON.parse(JSON.stringify(before)) : null,
++      proposedAfterSaleSnapshot: after ? JSON.parse(JSON.stringify(after)) : null,
++      appliedHistory: Array.isArray(appliedHistory) ? appliedHistory : []
++    };
++  },
++
++  applyApprovedChaofuGapAdjustment: async (params: {
++    approvedBy: string;
++    approvalReason: string;
++  }): Promise<{
++    ok: boolean;
++    errorCode?: string;
++    message: string;
++    record?: ChaofuGapAdjustmentRecord;
++  }> => {
++    const approvedBy = String(params?.approvedBy || '').trim();
++    const approvalReason = String(params?.approvalReason || '').trim();
++    if (!approvedBy || !approvalReason) {
++      return {
++        ok: false,
++        errorCode: 'APPROVAL_REQUIRED',
++        message: '歷史差額單更正必須填寫核准主管姓名與業務依據說明。'
++      };
+     }
+-    return list;
++
++    return withAcidTransactionLock(async () => {
++      const history = getLocalItem<ChaofuGapAdjustmentRecord[]>(CHAOFU_GAP_ADJUSTMENT_LEDGER_KEY, []);
++      const safeHistory = Array.isArray(history) ? history : [];
++      if (safeHistory.length > 0) {
++        return {
++          ok: false,
++          errorCode: 'ALREADY_APPLIED_ONCE',
++          message: `指定差額單已完成一次性核准更正（版本 v${safeHistory[safeHistory.length - 1].version}），禁止重複自動改帳。`
++        };
++      }
++
++      const currentSales = getLocalItem<ScratchSale[]>(STORAGE_KEYS.SALES, INITIAL_SALES);
++      const beforeSale = currentSales.find(s => s && s.id === CHAOFU_GAP_RECON_SALE_ID);
++      if (!beforeSale) {
++        return {
++          ok: false,
++          errorCode: 'TARGET_GAP_SALE_NOT_FOUND',
++          message: `查無指定差額單 (${CHAOFU_GAP_RECON_SALE_ID})，未執行任何異動。`
++        };
++      }
++
++      const preview = reconcileChaofuGapSaleList(currentSales);
++      const afterSale = preview.sales.find(s => s && s.id === CHAOFU_GAP_RECON_SALE_ID);
++      if (!preview.changed || !afterSale) {
++        return {
++          ok: false,
++          errorCode: 'NO_ADJUSTMENT_NEEDED',
++          message: '目前差額單金額與明細已一致，無須更正。'
++        };
++      }
++
++      const beforeSnapshot: ScratchSale = JSON.parse(JSON.stringify(beforeSale));
++      const afterSnapshot: ScratchSale = JSON.parse(JSON.stringify(afterSale));
++      const record: ChaofuGapAdjustmentRecord = {
++        adjustmentId: `chaofu-gap-adj-v1-${Date.now()}`,
++        version: safeHistory.length + 1,
++        targetSaleId: CHAOFU_GAP_RECON_SALE_ID,
++        approvedBy,
++        approvalReason,
++        appliedAt: taipeiOffsetIso(),
++        beforeSaleSnapshot: beforeSnapshot,
++        afterSaleSnapshot: afterSnapshot
++      };
++
++      setLocalItem(CHAOFU_GAP_ADJUSTMENT_LEDGER_KEY, [...safeHistory, record], false);
++      setLocalItem(STORAGE_KEYS.SALES, preview.sales, false);
++      await saveCloudDataImmediate('sales', preview.sales).catch(() => false);
++      await api.createAuditLog({
++        module: 'POS_SALES',
++        moduleText: '門市銷售與對帳',
++        actionType: 'UPDATE',
++        actionTypeText: '主管核准歷史差額單一次性更正',
++        targetId: CHAOFU_GAP_RECON_SALE_ID,
++        targetCode: beforeSnapshot.saleNo,
++        summary: `[v${record.version}] 核准人 ${approvedBy} 核准更正差額單 (${CHAOFU_GAP_RECON_SALE_ID})：更正前 NT$${beforeSnapshot.totalAmount} (${beforeSnapshot.status}) -> 更正後 NT$${afterSnapshot.totalAmount} (${afterSnapshot.status})；依據：${approvalReason}`,
++        riskLevel: 'HIGH',
++        status: 'SUCCESS',
++        beforeData: beforeSnapshot,
++        afterData: afterSnapshot
++      }).catch(() => {});
++
++      return {
++        ok: true,
++        message: `已完成指定差額單一次性核准更正（版本 v${record.version}），原始單據與異動前後紀錄均已完整留存。`,
++        record
++      };
++    });
++  },
++
++  getInventoryVerificationState: (): InventoryVerificationRuntimeState => {
++    return { ...inventoryVerificationState };
++  },
++
++  confirmInventoryVerificationAfterCheck: (verifiedBy: string = '門市主管'): InventoryVerificationRuntimeState => {
++    inventoryVerificationState = {
++      inventoryVerified: true,
++      status: 'verified',
++      reason: `已由 ${verifiedBy} 完成在席庫存核對`,
++      updatedAt: taipeiOffsetIso()
++    };
++    updateCloudSyncMetadata({
++      inventoryVerified: true,
++      inventoryVerificationStatus: 'verified'
++    });
++    return { ...inventoryVerificationState };
+   },
+ 
+   /**
+@@ -7698,6 +7843,37 @@
+       }
+       drStartupIdbJournalChecked = true;
+     }
++    // P0-2: 若雲端同步期間商品庫存無法核實 (標記「待核對」)，依門市離線規則限制未具實體在席本號/票號核實之結帳
++    if (!inventoryVerificationState.inventoryVerified) {
++      const targetStore = (saleData.storeId || 'BRANCH_A') as StoreId;
++      const localProds = getLocalItem<ScratchProduct[]>(STORAGE_KEYS.PRODUCTS, INITIAL_SCRATCH_PRODUCTS);
++      const itemsToVerify = Array.isArray(saleData.items) ? saleData.items : [];
++      const hasUnverifiedItem =
++        itemsToVerify.length === 0 ||
++        itemsToVerify.some(item => {
++          if (item.saleType === 'whole_book') return true;
++          const rawSerial = String(item.ticketSerial || item.barcode || '').trim();
++          const parsed = parseTaiwanLotteryBarcode(rawSerial);
++          if (!parsed.isComplete || !parsed.bookSerial || !parsed.ticketNoString) return true;
++          const prod = localProds.find(p => p.id === item.productId);
++          const storeBooks = prod?.activeBookInventory?.[targetStore] || [];
++          return !storeBooks.some(
++            b =>
++              b &&
++              b.bookSerial === parsed.bookSerial &&
++              (b.status === 'OPENED_AT_COUNTER' || b.status === 'SEALED') &&
++              (b.remainingTickets ?? 1) > 0
++          );
++        });
++      if (hasUnverifiedItem) {
++        return {
++          ok: false,
++          errorCode: 'INVENTORY_PENDING_VERIFICATION',
++          message:
++            '目前門市庫存狀態為「待核對」（雲端商品庫存尚未核實），依門市離線規則限制整本與未核實在席票號結帳；請先恢復同步或掃描本機已驗收在席實體單張條碼。'
++        };
++      }
++    }
+     return withAcidTransactionLock(async () => {
+       const sales = getLocalItem<ScratchSale[]>(STORAGE_KEYS.SALES, INITIAL_SALES);
+       const rawProducts = getLocalItem<ScratchProduct[]>(STORAGE_KEYS.PRODUCTS, INITIAL_SCRATCH_PRODUCTS);
+@@ -12978,36 +13154,105 @@
+ 
+   // 12. 雲端資料庫全系統同步機制 (跨電腦/跨瀏覽器/跨頁面，確保 AI Studio Preview 與正式網頁系統 100% 即時同步)
+   // 12.1 啟動時、切換視窗或手動觸發時，與雲端 Firestore 進行雙向時間戳校驗與同步
+-  syncAllFromCloud: async (forcePull: boolean = false): Promise<{ syncedCount: number; message: string }> => {
++  syncAllFromCloud: async (
++    forcePull: boolean = false
++  ): Promise<{
++    ok: boolean;
++    syncedCount: number;
++    confirmedPushCount?: number;
++    inventoryVerified: boolean;
++    inventoryVerificationStatus: 'verified' | 'pending_verification';
++    lastAttemptTime: string;
++    lastSuccessTime: string | null;
++    moduleResults: Record<string, ModuleSyncResult>;
++    message: string;
++  }> => {
+     let syncedCount = 0;
++    let confirmedPushCount = 0;
++    const attemptTime = formatTaipeiTimeOnly();
++    const moduleResults: Record<string, ModuleSyncResult> = {};
++
+     try {
++      updateCloudSyncMetadata({ status: 'syncing', lastAttemptTime: attemptTime });
+       if (forcePull) {
+         resetFirestoreQuotaCircuit();
+         await probeAndRecoverFirestoreConnection();
+       } else if (isFirestoreQuotaExhausted()) {
+         await probeAndRecoverFirestoreConnection();
+       }
++
++      // 只補送具備明確操作號 (opId) 的待傳原子變更，絕不觸發全庫覆寫上傳
++      await reconcilePendingAtomicOps({ onlyDue: !forcePull }).catch(() => null);
+       await flushSaleCloudOutbox().catch(() => 0);
++
+       const docKeys = Object.entries(CLOUD_DOC_KEYS);
+       const results = await Promise.all(
+         docKeys.map(async ([storageKey, docName]) => {
+           const localTs = getLocalWriteTimestamp(docName);
+-          const cloudMeta = await fetchCloudDataWithMeta<any>(docName, { ignoreLocalTimestamp: forcePull });
+-          return { storageKey, docName, localTs, cloudMeta };
++          try {
++            const cloudMeta = await fetchCloudDataWithMeta<any>(docName, { ignoreLocalTimestamp: forcePull });
++            const pullOk = cloudMeta.ok !== false;
++            moduleResults[docName] = {
++              module: docName,
++              ok: pullOk,
++              version: cloudMeta.version ?? null,
++              timestamp: cloudMeta.timestamp || 0,
++              source: cloudMeta.source,
++              ...(pullOk ? {} : { error: cloudMeta.error || 'CLOUD_PULL_FAILED' })
++            };
++            return { storageKey, docName, localTs, cloudMeta, pullOk };
++          } catch (pullErr: any) {
++            const errMsg = pullErr instanceof Error ? pullErr.message : String(pullErr || 'CLOUD_PULL_EXCEPTION');
++            moduleResults[docName] = {
++              module: docName,
++              ok: false,
++              version: null,
++              timestamp: 0,
++              source: 'none',
++              error: errMsg
++            };
++            return {
++              storageKey,
++              docName,
++              localTs,
++              cloudMeta: { payload: null, timestamp: 0, version: null, source: 'none' as const, ok: false, error: errMsg },
++              pullOk: false
++            };
++          }
+         })
+       );
+ 
++      const productsModuleOk = moduleResults.products ? moduleResults.products.ok : false;
++      if (!productsModuleOk) {
++        inventoryVerificationState = {
++          inventoryVerified: false,
++          status: 'pending_verification',
++          reason: moduleResults.products?.error || '雲端商品庫存拉取失敗，標記待核對',
++          updatedAt: taipeiOffsetIso()
++        };
++      } else {
++        inventoryVerificationState = {
++          inventoryVerified: true,
++          status: 'verified',
++          reason: null,
++          updatedAt: taipeiOffsetIso()
++        };
++      }
++
+       const queuedPushes = new Map<string, { docName: string; payload: any; options?: any }>();
+       const queueCloudPush = (docName: string, payload: any, options?: any) => {
++        // 拉取失敗的模組嚴禁反向推送本機整包資料覆蓋雲端
++        if (moduleResults[docName] && !moduleResults[docName].ok) return;
+         queuedPushes.set(getPrimaryCanonicalDocKey(docName), { docName, payload, options });
+       };
+ 
+       // 先合併彩券主檔刪除墓碑清單 (單調遞增聯集，確保任何門市刪除舊彩券後跨裝置永遠不會復活)
+       const deletedEntry = results.find(r => r.storageKey === STORAGE_KEYS.DELETED_PRODUCT_IDS);
+       const localTombstoneSet = getDeletedProductTombstones();
+-      const remoteTombstoneArr = Array.isArray(deletedEntry?.cloudMeta?.payload)
+-        ? deletedEntry!.cloudMeta.payload.map((x: any) => String(x || '').trim()).filter(Boolean)
+-        : [];
++      const remoteTombstoneArr =
++        deletedEntry?.pullOk && Array.isArray(deletedEntry?.cloudMeta?.payload)
++          ? deletedEntry!.cloudMeta.payload.map((x: any) => String(x || '').trim()).filter(Boolean)
++          : [];
+       const mergedTombstoneSet = new Set<string>([
+         ...Array.from(localTombstoneSet),
+         ...remoteTombstoneArr
+@@ -13015,7 +13260,7 @@
+       const mergedTombstoneList = Array.from(mergedTombstoneSet);
+       if (typeof window !== 'undefined' && mergedTombstoneList.length > 0) {
+         localStorage.setItem(STORAGE_KEYS.DELETED_PRODUCT_IDS, JSON.stringify(mergedTombstoneList));
+-        if (mergedTombstoneList.length > remoteTombstoneArr.length) {
++        if (deletedEntry?.pullOk && mergedTombstoneList.length > remoteTombstoneArr.length) {
+           queueCloudPush('deleted_product_ids', mergedTombstoneList);
+         }
+       }
+@@ -13038,9 +13283,11 @@
+       const auditEntry = results.find(r => r.storageKey === STORAGE_KEYS.AUDIT_LOGS);
+       const localAuditsRaw = typeof window !== 'undefined' ? localStorage.getItem(STORAGE_KEYS.AUDIT_LOGS) : null;
+       const localAudits: OperationAuditLog[] = localAuditsRaw ? (() => { try { return JSON.parse(localAuditsRaw) || []; } catch { return []; } })() : [];
+-      const remoteAudits: OperationAuditLog[] = Array.isArray(auditEntry?.cloudMeta?.payload) ? auditEntry!.cloudMeta.payload : [];
++      const remoteAudits: OperationAuditLog[] =
++        auditEntry?.pullOk && Array.isArray(auditEntry?.cloudMeta?.payload) ? auditEntry!.cloudMeta.payload : [];
+       const remoteAuditIds = new Set<string>(remoteAudits.map(a => (a && a.id ? String(a.id) : '')).filter(Boolean));
+-      const hasLocalUnsyncedAudits = localAudits.some(a => a && a.id && !remoteAuditIds.has(String(a.id)));
++      const hasLocalUnsyncedAudits =
++        Boolean(auditEntry?.pullOk) && localAudits.some(a => a && a.id && !remoteAuditIds.has(String(a.id)));
+       const mergedAuditMap = new Map<string, OperationAuditLog>();
+       for (const a of [...remoteAudits, ...localAudits]) {
+         if (a && a.id && !mergedAuditMap.has(String(a.id))) {
+@@ -13088,11 +13335,9 @@
+       ): { merged: ScratchProduct[]; hasLocalUnsyncedAdditions: boolean } => {
+         const map = new Map<string, ScratchProduct>();
+         let hasLocalAdditions = false;
+-        const remoteIds = new Set<string>();
+ 
+         for (const rp of remoteList) {
+           if (!rp || !rp.id || mergedTombstoneSet.has(String(rp.id))) continue;
+-          remoteIds.add(String(rp.id));
+           map.set(String(rp.id), rp);
+         }
+ 
+@@ -13222,8 +13467,9 @@
+         return { merged, hasLocalUnsyncedAdditions: hasLocalAdditions };
+       };
+ 
+-      for (const { storageKey, docName, localTs, cloudMeta } of results) {
++      for (const { storageKey, docName, localTs, cloudMeta, pullOk } of results) {
+         if (typeof window === 'undefined') continue;
++        if (!pullOk) continue;
+         if (storageKey === STORAGE_KEYS.DELETED_PRODUCT_IDS || storageKey === STORAGE_KEYS.AUDIT_LOGS) continue;
+         const localRaw = localStorage.getItem(storageKey);
+         const localParsed = localRaw ? (() => { try { return JSON.parse(localRaw); } catch { return null; } })() : null;
+@@ -13254,25 +13500,21 @@
+               syncedCount++;
+             } else if (UNION_ARRAY_STORAGE_KEYS.has(storageKey) && Array.isArray(cloudMeta.payload)) {
+               const localArr = Array.isArray(localParsed) ? localParsed : [];
+-              let { merged, hasLocalUnsyncedAdditions } = mergeRecordListLossless(
++              const { merged, hasLocalUnsyncedAdditions } = mergeRecordListLossless(
+                 storageKey,
+                 localArr,
+                 cloudMeta.payload,
+                 remoteIsNewer
+               );
+-              let gapChanged = false;
+-              if (storageKey === STORAGE_KEYS.SALES) {
+-                const gapRec = reconcileChaofuGapSaleList(merged as ScratchSale[]);
+-                if (gapRec.changed) {
+-                  merged = gapRec.sales;
+-                  gapChanged = true;
+-                }
++              // P0-1: 背景同步與合併嚴禁呼叫 reconcileChaofuGapSaleList 改寫歷史差額單
++              const serializedMerged = JSON.stringify(merged);
++              if (localRaw !== serializedMerged) {
++                localStorage.setItem(storageKey, serializedMerged);
+               }
+-              localStorage.setItem(storageKey, JSON.stringify(merged));
+               if (cloudMeta.timestamp > 0 && cloudMeta.timestamp > localTs) {
+                 recordLocalWriteTimestamp(docName, cloudMeta.timestamp);
+               }
+-              if (hasLocalUnsyncedAdditions || gapChanged) {
++              if (hasLocalUnsyncedAdditions) {
+                 queueCloudPush(docName, merged);
+               }
+               syncedCount++;
+@@ -13309,31 +13551,112 @@
+         if (visible.length !== products.length) localStorage.setItem(STORAGE_KEYS.PRODUCTS, JSON.stringify(visible));
+       }
+ 
++      let allPushesConfirmed = true;
+       if (queuedPushes.size > 0) {
+         const pushItems = Array.from(queuedPushes.values());
+         for (let i = 0; i < pushItems.length; i += 3) {
+-          await Promise.allSettled(
+-            pushItems.slice(i, i + 3).map(item => saveCloudDataImmediate(item.docName, item.payload, item.options))
++          const settled = await Promise.allSettled(
++            pushItems.slice(i, i + 3).map(async item => {
++              const confirmed = await saveCloudDataImmediate(item.docName, item.payload, item.options);
++              return { docName: item.docName, confirmed };
++            })
+           );
++          for (const entry of settled) {
++            if (entry.status === 'fulfilled' && entry.value.confirmed) {
++              confirmedPushCount++;
++            } else {
++              allPushesConfirmed = false;
++            }
++          }
+         }
+       }
+ 
++      const failedModules = Object.values(moduleResults).filter(m => !m.ok);
++      const overallOk = failedModules.length === 0 && allPushesConfirmed;
++      const doneTime = formatTaipeiTimeOnly();
++
++      if (overallOk) {
++        updateCloudSyncMetadata({
++          status: 'synced',
++          lastAttemptTime: attemptTime,
++          lastSyncTime: doneTime,
++          lastSuccessTime: doneTime,
++          inventoryVerified: inventoryVerificationState.inventoryVerified,
++          inventoryVerificationStatus: inventoryVerificationState.status,
++          moduleSyncResults: moduleResults
++        });
++      } else {
++        updateCloudSyncMetadata({
++          status: 'error',
++          lastAttemptTime: attemptTime,
++          inventoryVerified: inventoryVerificationState.inventoryVerified,
++          inventoryVerificationStatus: inventoryVerificationState.status,
++          moduleSyncResults: moduleResults,
++          errorMessage:
++            failedModules.length > 0
++              ? `部分雲端模組拉取失敗 (${failedModules.map(m => m.module).join(', ')})，已保留本機待傳並啟動退避重試。`
++              : '部分雲端差異推送尚未獲伺服器確認，系統將持續退避重試。'
++        });
++      }
++
++      const currentStatus = getSyncStatus();
+       return {
++        ok: overallOk,
+         syncedCount,
+-        message: `雲端資料庫同步完成！已成功對齊 ${syncedCount} 個模組（總店 ↔ 各分店無損同步）。`
++        confirmedPushCount,
++        inventoryVerified: inventoryVerificationState.inventoryVerified,
++        inventoryVerificationStatus: inventoryVerificationState.status,
++        lastAttemptTime: attemptTime,
++        lastSuccessTime: currentStatus.lastSuccessTime ?? currentStatus.lastSyncTime ?? null,
++        moduleResults,
++        message: overallOk
++          ? `雲端資料庫同步完成！已成功對齊 ${syncedCount} 個模組（總店 ↔ 各分店無損同步）。`
++          : `雲端同步未完全成功（失敗模組：${failedModules.length} 個），已保留本機待傳變更並停止全量覆寫。`
+       };
+-    } catch (e) {
++    } catch (e: any) {
+       console.warn('syncAllFromCloud error:', e);
++      inventoryVerificationState = {
++        inventoryVerified: false,
++        status: 'pending_verification',
++        reason: e instanceof Error ? e.message : String(e || 'SYNC_EXCEPTION'),
++        updatedAt: taipeiOffsetIso()
++      };
++      updateCloudSyncMetadata({
++        status: 'error',
++        lastAttemptTime: attemptTime,
++        inventoryVerified: false,
++        inventoryVerificationStatus: 'pending_verification',
++        moduleSyncResults: moduleResults,
++        errorMessage: '雲端同步失敗，將保留本機待傳變更並非同步退避重試。'
++      });
++      const currentStatus = getSyncStatus();
+       return {
++        ok: false,
+         syncedCount,
++        confirmedPushCount,
++        inventoryVerified: false,
++        inventoryVerificationStatus: 'pending_verification',
++        lastAttemptTime: attemptTime,
++        lastSuccessTime: currentStatus.lastSuccessTime ?? currentStatus.lastSyncTime ?? null,
++        moduleResults,
+         message: '雲端同步過程部分資料載入失敗，將持續以離線快取為準並非同步重試。'
+       };
+     }
+   },
+ 
+-  // 12.2 將本機所有資料主動上傳備份至雲端 Firestore
+-  pushAllToCloud: async (): Promise<{ pushedCount: number; message: string }> => {
++  // 手動同步安全入口：拉取失敗時僅保留本機具明確 opId 的待傳變更並退避重試，嚴禁自動觸發 pushAllToCloud 全庫覆寫
++  runSafeManualCloudSync: async () => {
++    const res = await api.syncAllFromCloud(true);
++    if (!res.ok) {
++      await reconcilePendingAtomicOps({ onlyDue: true }).catch(() => null);
++    }
++    return res;
++  },
++
++  // 12.2 將本機所有資料主動上傳備份至雲端 Firestore（僅人工災難復原時顯式呼叫，且收到伺服器確認後才累計筆數）
++  pushAllToCloud: async (): Promise<{ pushedCount: number; failedModules?: string[]; message: string }> => {
+     let pushedCount = 0;
++    const failedModules: string[] = [];
+     try {
+       resetFirestoreQuotaCircuit();
+       await probeAndRecoverFirestoreConnection();
+@@ -13346,24 +13669,48 @@
+           try {
+             const data = JSON.parse(raw);
+             pushTasks.push({ docName, data });
+-            pushedCount++;
+-          } catch (e) {}
++          } catch {}
+         }
+       }
+       for (let i = 0; i < pushTasks.length; i += 3) {
+-        await Promise.all(
+-          pushTasks.slice(i, i + 3).map(task => saveCloudDataImmediate(task.docName, task.data))
++        const batchResults = await Promise.allSettled(
++          pushTasks.slice(i, i + 3).map(async task => {
++            const confirmed = await saveCloudDataImmediate(task.docName, task.data);
++            return { docName: task.docName, confirmed };
++          })
+         );
++        for (const entry of batchResults) {
++          if (entry.status === 'fulfilled' && entry.value.confirmed) {
++            pushedCount++;
++          } else if (entry.status === 'fulfilled') {
++            failedModules.push(entry.value.docName);
++          } else {
++            failedModules.push('unknown_module');
++          }
++        }
+       }
+-      soundManager.playSuccess();
++      if (pushedCount > 0 && failedModules.length === 0) {
++        soundManager.playSuccess();
++        return {
++          pushedCount,
++          failedModules,
++          message: `已成功將全系統 ${pushedCount} 個資料庫模組同步寫入並獲雲端確認！`
++        };
++      }
++      soundManager.playError();
+       return {
+         pushedCount,
+-        message: `已成功將全系統 ${pushedCount} 個資料庫模組同步寫入至 Firebase 雲端資料庫！`
++        failedModules,
++        message:
++          pushedCount > 0
++            ? `部分模組已確認寫入 (${pushedCount} 個成功，${failedModules.length} 個未獲確認)。`
++            : `上傳至雲端資料庫未獲確認（失敗模組 ${failedModules.length} 個），未計入成功同步筆數。`
+       };
+     } catch (e) {
+       soundManager.playError();
+       return {
+-        pushedCount: 0,
++        pushedCount,
++        failedModules,
+         message: '上傳至雲端資料庫失敗：' + String(e)
+       };
+     }
+@@ -16039,7 +16386,8 @@
+   adjustStoreOnHandStock: { action: '在席庫存調整', anyOf: ['canStocktake', 'canReceivePO', 'canConfigureBackend'], store: paramStore, extra: { adjustedCount: 0 } },
+   saveStocktakeSnapshot: { action: '儲存盤點結果', anyOf: ['canStocktake'], store: paramStore, throws: true },
+   reconcileStocktakeDiscrepancies: { action: '盤點差異修正', anyOf: ['canStocktake'], store: args => args[0]?.storeId || 'ALL', throws: true },
+-  restoreFromDrSnapshot: { action: '還原系統快照', anyOf: ['canManageAccounts'], throws: true }
++  restoreFromDrSnapshot: { action: '還原系統快照', anyOf: ['canManageAccounts'], throws: true },
++  applyApprovedChaofuGapAdjustment: { action: '主管核准歷史差額單更正', anyOf: ['canDeleteRecords', 'canManageAccounts'] }
+ };
+ 
+ for (const [name, rule] of Object.entries(STAFF_GUARDS)) {
+diff -ruN a/src/services/cloudSync.ts b/src/services/cloudSync.ts
+--- a/src/services/cloudSync.ts	2026-12-21 09:55:41.988345902 +0000
++++ b/src/services/cloudSync.ts	2026-12-21 09:55:41.892571234 +0000
+@@ -213,13 +213,27 @@
+   lastConfirmedAt: string | null;
+ }
+ 
++export interface ModuleSyncResult {
++  module: string;
++  ok: boolean;
++  version: number | null;
++  timestamp: number;
++  source: 'firestore' | 'server' | 'none';
++  error?: string;
++}
++
+ export interface CloudStorageSyncInfo {
+   lastSyncTime: string | null;
++  lastSuccessTime?: string | null;
++  lastAttemptTime?: string | null;
+   lastConfirmedSyncTime?: string | null;
+   status: SyncStatus;
+   detailedState?: DetailedSyncState;
+   errorMessage?: string;
+   isCloudReady: boolean;
++  inventoryVerified?: boolean;
++  inventoryVerificationStatus?: 'verified' | 'pending_verification';
++  moduleSyncResults?: Record<string, ModuleSyncResult>;
+   firestoreQuotaCircuitOpen?: boolean;
+   backendServerAvailable?: boolean;
+   deployMode?: DeploySyncMode;
+@@ -588,9 +602,13 @@
+ 
+ let currentSyncInfo: CloudStorageSyncInfo = {
+   lastSyncTime: null,
++  lastSuccessTime: null,
++  lastAttemptTime: null,
+   lastConfirmedSyncTime: null,
+   status: 'syncing',
+   isCloudReady: true,
++  inventoryVerified: true,
++  inventoryVerificationStatus: 'verified',
+   backendServerAvailable: true,
+   deployMode: 'dual_engine',
+   pendingCount: 0,
+@@ -1942,10 +1960,15 @@
+   markMirrorDocSuccess();
+   currentSyncInfo = {
+     lastSyncTime: null,
++    lastSuccessTime: null,
++    lastAttemptTime: null,
+     lastConfirmedSyncTime: null,
+     status: 'syncing',
+     detailedState: 'syncing',
+     isCloudReady: true,
++    inventoryVerified: true,
++    inventoryVerificationStatus: 'verified',
++    moduleSyncResults: undefined,
+     backendServerAvailable: true,
+     deployMode: 'dual_engine',
+     pendingCount: 0,
+@@ -2059,6 +2082,10 @@
+   markMirrorDocSuccess();
+ }
+ 
++export function updateCloudSyncMetadata(update: Partial<CloudStorageSyncInfo>): void {
++  notifyStatus(update);
++}
++
+ function notifyStatus(update: Partial<CloudStorageSyncInfo>) {
+   const unconfirmedPending = getUnconfirmedPendingCount();
+   const notifyPendingCount = getNotifyOnlyPendingCount();
+@@ -2086,34 +2113,51 @@
+       enriched.detailedState = 'conflict_manual_review';
+       enriched.errorMessage = `有 ${conflictCount} 筆交易衝突需人工核對（已停止自動重試）`;
+       delete enriched.lastSyncTime;
++      delete enriched.lastSuccessTime;
+     } else if (failedCount > 0) {
+       enriched.status = 'error';
+       enriched.detailedState = 'sync_failed';
+       enriched.errorMessage = `有 ${failedCount} 筆交易達重試上限仍同步失敗，已完整保留原單，請由管理員核對並手動重送`;
+       delete enriched.lastSyncTime;
++      delete enriched.lastSuccessTime;
+     } else if (unconfirmedPending > 0) {
+       enriched.status = 'error';
+       enriched.detailedState = 'local_saved_pending';
+       enriched.errorMessage = `尚有 ${unconfirmedPending} 筆交易本機已存待同步，系統將以原單號自動重試；請勿清除瀏覽器資料`;
+       delete enriched.lastSyncTime;
++      delete enriched.lastSuccessTime;
+     } else if (mirrorWriteFailing) {
+       const detail = lastMirrorWriteError ? ` (${lastMirrorWriteError})` : '';
+       enriched.status = 'error';
+       enriched.detailedState = 'sync_failed';
+       enriched.errorMessage = `資料尚未寫入雲端${detail}，系統會自動重試；請勿清除瀏覽器資料`;
+       delete enriched.lastSyncTime;
++      delete enriched.lastSuccessTime;
+     } else if (notifyPendingCount > 0) {
+       enriched.detailedState = 'cloud_confirmed_notify_pending';
+       enriched.errorMessage = undefined;
++      if (enriched.lastSyncTime) {
++        enriched.lastSuccessTime = enriched.lastSyncTime;
++        lastConfirmedSyncTimeValue = enriched.lastSyncTime;
++        enriched.lastConfirmedSyncTime = enriched.lastSyncTime;
++      }
+     } else {
+       enriched.detailedState = 'confirmed_synced';
+       enriched.errorMessage = undefined;
++      if (enriched.lastSyncTime) {
++        enriched.lastSuccessTime = enriched.lastSyncTime;
++        lastConfirmedSyncTimeValue = enriched.lastSyncTime;
++        enriched.lastConfirmedSyncTime = enriched.lastSyncTime;
++      }
+     }
+   } else if (enriched.status === 'syncing') {
+     enriched.detailedState = 'syncing';
++    delete enriched.lastSyncTime;
++    delete enriched.lastSuccessTime;
+   } else if (enriched.status === 'error' || enriched.status === 'offline') {
+-    // P0-02: 未確認或失敗狀態絕不推進 lastSyncTime
++    // P0-02: 未確認或失敗狀態絕不推進 lastSyncTime / lastSuccessTime
+     delete enriched.lastSyncTime;
++    delete enriched.lastSuccessTime;
+     if (!enriched.detailedState) {
+       if (conflictCount > 0) enriched.detailedState = 'conflict_manual_review';
+       else if (failedCount > 0) enriched.detailedState = 'sync_failed';
+@@ -2127,6 +2171,7 @@
+     enriched.detailedState = 'local_storage_failed';
+     enriched.errorMessage = storageQuotaWarningMessage || storageWarning;
+     delete enriched.lastSyncTime;
++    delete enriched.lastSuccessTime;
+   }
+ 
+   currentSyncInfo = { ...currentSyncInfo, ...enriched };
+@@ -2290,9 +2335,12 @@
+ export interface CloudDocMetaResult<T> {
+   payload: T | null;
+   timestamp: number;
++  version?: number | null;
+   updatedAt?: string;
+   clientId?: string;
+   source: 'firestore' | 'server' | 'none';
++  ok?: boolean;
++  error?: string;
+   /** 商品清單已直接對齊到本機，呼叫端不需要再合併 */
+   rebased?: boolean;
+ }
+@@ -2304,9 +2352,15 @@
+   docKey: string,
+   options?: { ignoreLocalTimestamp?: boolean }
+ ): Promise<CloudDocMetaResult<T>> {
+-  notifyStatus({ status: 'syncing' });
++  const attemptTimeStr = formatTaipeiTimeOnly();
++  notifyStatus({ status: 'syncing', lastAttemptTime: attemptTimeStr });
+   const mirrorKeys = getMirrorDocKeys(docKey);
++  const hasCloudTransport = (!isFirestoreQuotaExhausted() && canUseFirestoreSdk()) || canUseBackendApi();
+   let verifiedRead = false;
++  let verifiedSource: 'firestore' | 'server' | 'none' = 'none';
++  let observedRemoteVersion: number | null = null;
++  let observedRemoteTs = 0;
++  let lastPullError: string | undefined;
+ 
+   // 1. 優先從跨環境共用的 Firestore 讀取 (先讀正規化 v1 主鍵，僅於不存在時才讀舊短鍵，節省 50% 每日讀取配額)
+   if (!isFirestoreQuotaExhausted() && canUseFirestoreSdk()) {
+@@ -2333,6 +2387,7 @@
+       }
+ 
+       verifiedRead = true;
++      verifiedSource = 'firestore';
+       let bestPayload: T | null = null;
+       let bestData: any = null;
+       let bestTs = 0;
+@@ -2355,21 +2410,32 @@
+         }
+       }
+ 
++      observedRemoteTs = bestTs;
++      observedRemoteVersion =
++        bestData && (Number.isFinite(Number(bestData.version)) || Number.isFinite(Number(bestData.rev)))
++          ? Number(bestData.version ?? bestData.rev)
++          : null;
++
+       if (bestPayload !== null && getPrimaryCanonicalDocKey(docKey) === PRODUCTS_KEY && Array.isArray(bestPayload)) {
+         const rev = Number(bestData?.rev || 0);
+         const remoteOps = Array.isArray(bestData?.ops) ? bestData.ops.map(String) : undefined;
+         if (isNewerProductCloud(rev, bestTs)) setProductCloud(bestPayload, rev, bestTs, remoteOps);
+         if (rebaseLocalProducts()) {
++          const successTimeStr = formatTaipeiTimeOnly();
+           notifyStatus({
+             status: 'synced',
+-            lastSyncTime: new Date().toLocaleTimeString('zh-TW', { hour12: false, timeZone: 'Asia/Taipei' })
++            lastAttemptTime: attemptTimeStr,
++            lastSyncTime: successTimeStr,
++            lastSuccessTime: successTimeStr
+           });
+           return {
+             payload: productStore!.read() as T,
+             timestamp: bestTs,
++            version: observedRemoteVersion ?? rev,
+             updatedAt: bestUpdatedAt,
+             clientId: bestClientId,
+             source: 'firestore',
++            ok: true,
+             rebased: true
+           };
+         }
+@@ -2391,21 +2457,27 @@
+           if (bestTs > localTs) recordLocalWriteTimestamp(docKey, bestTs);
+           bestPayload = (await expandCloudPayload(docKey, bestData)) as T;
+           rememberCloudBase(docKey, bestPayload, 'firestore');
++          const successTimeStr = formatTaipeiTimeOnly();
+           notifyStatus({
+             status: 'synced',
+-            lastSyncTime: new Date().toLocaleTimeString('zh-TW', { hour12: false, timeZone: 'Asia/Taipei' })
++            lastAttemptTime: attemptTimeStr,
++            lastSyncTime: successTimeStr,
++            lastSuccessTime: successTimeStr
+           });
+           return {
+             payload: bestPayload,
+             timestamp: bestTs,
++            version: observedRemoteVersion,
+             updatedAt: bestUpdatedAt,
+             clientId: bestClientId,
+-            source: 'firestore'
++            source: 'firestore',
++            ok: true
+           };
+         }
+       }
+     } catch (err: any) {
+       verifiedRead = false;
++      lastPullError = err instanceof Error ? err.message : String(err?.message || err || 'FIRESTORE_READ_ERROR');
+       handleFirestoreError(err);
+     }
+   }
+@@ -2418,8 +2490,21 @@
+       if (res.ok && contentType.includes('application/json')) {
+         const json = await res.json();
+         verifiedRead = json.ok === true && json.storageBackend === 'firestore_shared';
++        if (verifiedRead) {
++          verifiedSource = 'server';
++          lastPullError = undefined;
++        } else {
++          lastPullError = String(json?.error || 'UNVERIFIED_STORAGE_BACKEND');
++        }
++        const remoteVersion =
++          Number.isFinite(Number(json?.version)) || Number.isFinite(Number(json?.rev))
++            ? Number(json.version ?? json.rev)
++            : null;
++        observedRemoteVersion = remoteVersion;
++
+         if (json.exists && json.payload !== null && json.payload !== undefined) {
+           const remoteTs = parseRemoteDocTimestamp(json?.timestamp, json?.updatedAt || json?.lastUpdated);
++          observedRemoteTs = remoteTs;
+           const localTs = getLocalWriteTimestamp(docKey);
+           const remoteClientId = json?.clientId || undefined;
+           const isUninitializedEmptyArray =
+@@ -2434,33 +2519,76 @@
+             if (remoteTs > 0) recordLocalWriteTimestamp(docKey, remoteTs);
+             // Firestore 正常時，後端容器副本（重新部署會清空）不可當成合併基準
+             if (!canCommitMergedToFirestore()) rememberCloudBase(docKey, json.payload, 'server');
+-            notifyStatus({
+-              status: 'synced',
+-              lastSyncTime: new Date().toLocaleTimeString('zh-TW', { hour12: false, timeZone: 'Asia/Taipei' })
+-            });
++            if (verifiedRead) {
++              const successTimeStr = formatTaipeiTimeOnly();
++              notifyStatus({
++                status: 'synced',
++                lastAttemptTime: attemptTimeStr,
++                lastSyncTime: successTimeStr,
++                lastSuccessTime: successTimeStr
++              });
++            }
+             return {
+               payload: json.payload as T,
+               timestamp: remoteTs,
++              version: remoteVersion,
+               updatedAt: json?.updatedAt || json?.lastUpdated,
+               clientId: remoteClientId,
+-              source: 'server'
++              source: 'server',
++              ok: verifiedRead,
++              ...(verifiedRead ? {} : { error: lastPullError })
+             };
+           }
+         }
+-      } else if (res.status === 404 || (res.ok && !contentType.includes('application/json'))) {
+-        backendServerAvailableState = false;
++      } else {
++        if (res.status === 404 || (res.ok && !contentType.includes('application/json'))) {
++          backendServerAvailableState = false;
++        }
++        let errDetail = `HTTP_${res.status}`;
++        try {
++          if (contentType.includes('application/json')) {
++            const errJson = await res.json();
++            if (errJson?.error) errDetail = String(errJson.error);
++          }
++        } catch {}
++        lastPullError = errDetail;
+       }
+-    } catch (serverErr) {
++    } catch (serverErr: any) {
++      lastPullError = serverErr instanceof Error ? serverErr.message : String(serverErr || 'SERVER_FETCH_FAILED');
+       console.warn(`[CloudSync] Backend server fetch failed for ${docKey}:`, serverErr);
+     }
+   }
+ 
+   if (verifiedRead) {
+-    notifyStatus({ status: 'synced', lastSyncTime: new Date().toLocaleTimeString('zh-TW', { hour12: false, timeZone: 'Asia/Taipei' }) });
+-  } else {
+-    notifyStatus({ status: 'error', errorMessage: '尚未取得雲端資料，請確認連線後重新同步。' });
++    const successTimeStr = formatTaipeiTimeOnly();
++    notifyStatus({
++      status: 'synced',
++      lastAttemptTime: attemptTimeStr,
++      lastSyncTime: successTimeStr,
++      lastSuccessTime: successTimeStr
++    });
++    return {
++      payload: null,
++      timestamp: observedRemoteTs,
++      version: observedRemoteVersion,
++      source: verifiedSource,
++      ok: true
++    };
+   }
+-  return { payload: null, timestamp: 0, source: 'none' };
++
++  notifyStatus({
++    status: 'error',
++    lastAttemptTime: attemptTimeStr,
++    errorMessage: '尚未取得雲端資料，請確認連線後重新同步。'
++  });
++  return {
++    payload: null,
++    timestamp: 0,
++    version: null,
++    source: 'none',
++    ok: !hasCloudTransport ? false : false,
++    error: lastPullError || (hasCloudTransport ? 'CLOUD_PULL_UNVERIFIED' : 'CLOUD_TRANSPORT_UNAVAILABLE')
++  };
+ }
+ 
+ /**
+@@ -4178,7 +4306,7 @@
+   docKey: string,
+   payload: T,
+   options?: { allowDestructiveReplace?: boolean; mergeFirestore?: boolean; removeKeys?: string[] }
+-): Promise<void> {
++): Promise<boolean> {
+   for (const k of getMirrorDocKeys(docKey)) {
+     if (pendingSaveTimers[k]) {
+       clearTimeout(pendingSaveTimers[k]);
+@@ -4187,10 +4315,10 @@
+   }
+   // 帳號清單不可整份覆寫（全新瀏覽器的預設清單會蓋掉其他電腦改過的密碼與帳號）
+   if (getPrimaryCanonicalDocKey(docKey) === ACCOUNTS_KEY && Array.isArray(payload) && !options?.allowDestructiveReplace) {
+-    await saveAccountChanges(null, payload as any[]);
+-    return;
++    return await saveAccountChanges(null, payload as any[]);
+   }
+-  notifyStatus({ status: 'syncing' });
++  const attemptTimeStr = formatTaipeiTimeOnly();
++  notifyStatus({ status: 'syncing', lastAttemptTime: attemptTimeStr });
+   const now = Date.now();
+   recordLocalWriteTimestamp(docKey, now);
+ 
+@@ -4214,12 +4342,18 @@
+     clientId: CLIENT_INSTANCE_ID
+   });
+ 
++  const attemptedFirestore = !isFirestoreQuotaExhausted() && canUseFirestoreSdk();
++  const attemptedServer = canUseBackendApi();
++  let firestoreSaveSucceeded = false;
++  let lastWriteError: any = null;
++
+   // 1. 寫入 Google Cloud Firestore (同時寫入短鍵名與 v1 正規化鍵名，確保跨環境雙向即時監聽零漏接)
+   const firestorePromise = (async () => {
+-    if (isFirestoreQuotaExhausted() || !canUseFirestoreSdk()) return;
++    if (!attemptedFirestore) return;
+     // 多台收銀機共用的單據/商品文檔：改用交易式三方合併，避免舊快照覆蓋其他台的寫入
+     if ((!options?.allowDestructiveReplace || options.mergeFirestore) && Array.isArray(payload) && isMergeListDoc(docKey)) {
+       await writeMirrorMerged(docKey, payload as any[], options?.removeKeys ? { removeKeys: options.removeKeys } : {});
++      firestoreSaveSucceeded = !failingMirrorDocs.has(getPrimaryCanonicalDocKey(docKey));
+       return;
+     }
+     const canonicalKey = getPrimaryCanonicalDocKey(docKey);
+@@ -4280,8 +4414,10 @@
+         }
+         await withFastTimeout(batch.commit(), 4500);
+       }
++      firestoreSaveSucceeded = true;
+       markMirrorDocSuccess(docKey);
+     } catch (fsErr: any) {
++      lastWriteError = fsErr;
+       markMirrorDocFailure(docKey, fsErr);
+       handleFirestoreError(fsErr);
+     }
+@@ -4290,7 +4426,7 @@
+   // 2. 同步持久化至 Cloud Run Express 後端資料庫 (預設採用無損合併，僅在明確刪除/清空時設定 allowDestructiveReplace)
+   let serverSaveSucceeded = false;
+   const serverPromise = (async () => {
+-    if (!canUseBackendApi()) return;
++    if (!attemptedServer) return;
+     try {
+       const res = await fetchApiNoStore(`/api/sync/${docKey}`, {
+         method: 'POST',
+@@ -4305,22 +4441,41 @@
+       });
+       if (res.ok) {
+         serverSaveSucceeded = true;
++      } else {
++        lastWriteError = new Error(`HTTP_${res.status}`);
+       }
+-    } catch {
+-      // Ignore offline/test environment relative fetch note
++    } catch (srvErr) {
++      lastWriteError = srvErr;
+     }
+   })();
+ 
+   await Promise.allSettled([firestorePromise, serverPromise]);
++  const confirmed = firestoreSaveSucceeded || serverSaveSucceeded;
+   if (serverSaveSucceeded) {
+     markMirrorDocSuccess(docKey);
+     cancelMergedRetry(docKey);
+   }
+ 
+-  notifyStatus({ 
+-    status: 'synced', 
+-    lastSyncTime: new Date().toLocaleTimeString('zh-TW', { hour12: false, timeZone: 'Asia/Taipei' }) 
+-  });
++  const doneTimeStr = formatTaipeiTimeOnly();
++  if (confirmed) {
++    notifyStatus({
++      status: 'synced',
++      lastAttemptTime: doneTimeStr,
++      lastSyncTime: doneTimeStr,
++      lastSuccessTime: doneTimeStr
++    });
++    return true;
++  }
++
++  if (attemptedFirestore || attemptedServer) {
++    markMirrorDocFailure(docKey, lastWriteError || new Error('CLOUD_WRITE_UNCONFIRMED'));
++    notifyStatus({
++      status: 'error',
++      lastAttemptTime: doneTimeStr,
++      errorMessage: '雲端寫入未獲伺服器確認，已保留本機資料並將自動重試。'
++    });
++  }
++  return false;
+ }
+ 
+ const ACCOUNTS_KEY = 'scratch_accounts_v1';
+@@ -4372,16 +4527,16 @@
+  * prev 為 null 時只在雲端沒有帳號清單時建立。
+  */
+ let accountSaveQueue: Promise<unknown> = Promise.resolve();
+-export function saveAccountChanges(prev: any[] | null, next: any[]): Promise<void> {
++export function saveAccountChanges(prev: any[] | null, next: any[]): Promise<boolean> {
+   const prevCopy = prev ? JSON.parse(JSON.stringify(prev)) : null;
+   const nextCopy = JSON.parse(JSON.stringify(next));
+-  const job = accountSaveQueue.catch(() => {}).then(() => commitAccountChanges(prevCopy, nextCopy, 0));
+-  accountSaveQueue = job.catch(() => {});
++  const job = accountSaveQueue.catch(() => false).then(() => commitAccountChanges(prevCopy, nextCopy, 0));
++  accountSaveQueue = job.catch(() => false);
+   return job;
+ }
+ 
+-async function commitAccountChanges(prev: any[] | null, next: any[], attempt: number): Promise<void> {
+-  if (!canUseFirestoreSdk()) return;
++async function commitAccountChanges(prev: any[] | null, next: any[], attempt: number): Promise<boolean> {
++  if (!canUseFirestoreSdk() && !canUseBackendApi()) return false;
+   const now = Date.now();
+   if (canCommitMergedToFirestore()) {
+     await acquireFsTxSlot();
+@@ -4405,7 +4560,7 @@
+         8000
+       );
+       markMirrorDocSuccess(ACCOUNTS_KEY);
+-      return;
++      return true;
+     } catch (err: any) {
+       markMirrorDocFailure(ACCOUNTS_KEY, err);
+       handleFirestoreError(err);
+@@ -4419,7 +4574,10 @@
+       if (cur.ok) {
+         const body = await cur.json();
+         const merged = applyAccountChanges(Array.isArray(body?.payload) ? body.payload : null, prev, next);
+-        if (!merged) return;
++        if (!merged) {
++          markMirrorDocSuccess(ACCOUNTS_KEY);
++          return true;
++        }
+         const res = await fetchApiNoStore(`/api/sync/${ACCOUNTS_KEY}`, {
+           method: 'POST',
+           headers: { 'Content-Type': 'application/json' },
+@@ -4427,17 +4585,21 @@
+         });
+         if (res.ok) {
+           markMirrorDocSuccess(ACCOUNTS_KEY);
+-          return;
++          return true;
+         }
+       }
+-    } catch {}
++      markMirrorDocFailure(ACCOUNTS_KEY, new Error(`HTTP_${cur.status}`));
++    } catch (err) {
++      markMirrorDocFailure(ACCOUNTS_KEY, err);
++    }
+   }
+   // 兩條通道都失敗：稍後重送同一份差額（不做覆蓋式寫入）
+   if (prev && attempt < 10) {
+     setTimeout(() => {
+-      accountSaveQueue = accountSaveQueue.catch(() => {}).then(() => commitAccountChanges(prev, next, attempt + 1)).catch(() => {});
++      accountSaveQueue = accountSaveQueue.catch(() => false).then(() => commitAccountChanges(prev, next, attempt + 1)).catch(() => false);
+     }, 10000);
+   }
++  return false;
+ }
+ 
+ /**
+diff -ruN a/src/__tests__/R7-p0-ops-and-perf-20261221.test.ts b/src/__tests__/R7-p0-ops-and-perf-20261221.test.ts
+--- a/src/__tests__/R7-p0-ops-and-perf-20261221.test.ts	2026-12-21 09:56:10.497304665 +0000
++++ b/src/__tests__/R7-p0-ops-and-perf-20261221.test.ts	2026-12-21 09:56:10.524493057 +0000
+@@ -9,7 +9,7 @@
+   resetAtomicSyncStateForTest,
+   setForceBackendApiForTest,
+   saveCloudDataImmediate,
+-  submitAtomicCloudMutation,
++  executeAtomicCloudMutation,
+   reconcilePendingAtomicOps
+ } from '../services/cloudSync';
+ import { ScratchSale } from '../types';
+@@ -323,6 +323,36 @@
+       const previewOnly = reconcileChaofuGapSaleList([buildChaofuGapSale({ totalAmount: 100 })]);
+       expect(previewOnly.changed).toBe(true);
+       expect(previewOnly.sales[0].totalAmount).toBe(8300);
++
++      // 驗證一次性主管核准有版本與異動前後紀錄的更正程序
++      memStorage.clear();
++      memStorage.seedRaw('scratch_wms_sales', [
++        buildNormalChaofuSale('real-a', 3000),
++        buildChaofuGapSale({ totalAmount: 8100 })
++      ]);
++      const missingApproval = await api.applyApprovedChaofuGapAdjustment({
++        approvedBy: '',
++        approvalReason: ''
++      });
++      expect(missingApproval.ok).toBe(false);
++      expect(missingApproval.errorCode).toBe('APPROVAL_REQUIRED');
++
++      const approvedRes = await api.applyApprovedChaofuGapAdjustment({
++        approvedBy: '總店財務主管陳經理',
++        approvalReason: '核對 2026-12-02 朝富店實體簽單與台彩日報表後核准調整過渡差額'
++      });
++      expect(approvedRes.ok).toBe(true);
++      expect(approvedRes.record?.version).toBe(1);
++      expect(approvedRes.record?.beforeSaleSnapshot.totalAmount).toBe(8100);
++      expect(approvedRes.record?.afterSaleSnapshot.totalAmount).toBe(5300);
++
++      // 第二次重複呼叫必須攔截，確保為一次性更正程序
++      const duplicateRes = await api.applyApprovedChaofuGapAdjustment({
++        approvedBy: '總店財務主管陳經理',
++        approvalReason: '重複測試'
++      });
++      expect(duplicateRes.ok).toBe(false);
++      expect(duplicateRes.errorCode).toBe('ALREADY_APPLIED_ONCE');
+     });
+   });
+ 
+@@ -435,7 +465,7 @@
+       globalThis.fetch = vi.fn(async (input: any, init?: RequestInit) => {
+         const url = String(input);
+         const method = String(init?.method || 'GET').toUpperCase();
+-        if (url.includes('/api/sync/atomic-mutation') && method === 'POST') {
++        if (url.includes('/api/sync/atomic-transaction') && method === 'POST') {
+           if (!allowServerAccept) {
+             throw new Error('Network unreachable');
+           }
+@@ -449,10 +479,12 @@
+           return new Response(
+             JSON.stringify({
+               ok: true,
++              committed: true,
++              verifiedCommit: true,
+               opId: body.opId,
+-              version: 11,
+-              firestoreConfirmed: true,
+-              serverConfirmed: true
++              saleId: body.saleId,
++              storeId: body.storeId,
++              version: 11
+             }),
+             { status: 200, headers: { 'Content-Type': 'application/json' } }
+           );
+@@ -474,11 +506,11 @@
+       expect(failedPush.pushedCount).toBe(0);
+ 
+       // 離線送出具明確 opId 的原子變更：保留於待傳佇列，confirmedCount 為 0
+-      const queued = await submitAtomicCloudMutation({
++      const queued = await executeAtomicCloudMutation({
+         opId: 'op-sale-branch-a-001',
+         storeId: 'BRANCH_A',
+         saleId: 'sale-branch-a-001',
+-        stockDeltas: [{ productId: 'scratch-200-6875', storeId: 'BRANCH_A', booksDelta: 0, looseDelta: -1 }],
++        stockDeltas: [{ productId: 'scratch-200-6875', stockKey: 'stockBranchA', dBooks: 0, dLoose: -1, ticketsPerBook: 100 }],
+         upserts: { scratch_sales_v1: [buildNormalChaofuSale('sale-branch-a-001', 200)] }
+       });
+       expect(queued.outcome).toBe('queued_offline');
+@@ -487,12 +519,40 @@
+       // 恢復連線後重送兩次：只以原 opId 補送，收到確認後才計數，且絕不重複扣庫
+       allowServerAccept = true;
+       const replay1 = await reconcilePendingAtomicOps({ onlyDue: false });
+-      expect(replay1.confirmedIds).toContain('op-sale-branch-a-001');
++      expect(replay1.confirmedIds).toContain(queued.opId);
+       expect(getSyncStatus().confirmedCount).toBe(1);
+ 
+       const replay2 = await reconcilePendingAtomicOps({ onlyDue: false });
+       expect(replay2.confirmedIds.length).toBe(0);
+       expect(stockDeductCount).toBe(1);
++
++      // 驗證庫存不可核實標記「待核對」時依門市離線規則限制未核實整本/散張結帳，恢復同步後解除
++      allowServerAccept = false;
++      await api.syncAllFromCloud(true);
++      expect(api.getInventoryVerificationState().inventoryVerified).toBe(false);
++      const blockedSale = await api.createSale({
++        storeId: 'BRANCH_A',
++        cashier: '朝富店員A',
++        paymentMethod: 'cash',
++        items: [
++          {
++            productId: 'scratch-200-6875',
++            gameNo: '5172',
++            name: '(200元)猜拳高手',
++            denomination: 200,
++            barcode: '5172',
++            saleType: 'whole_book',
++            qty: 1,
++            unitPrice: 20000,
++            totalAmount: 20000
++          }
++        ]
++      });
++      expect(blockedSale.ok).toBe(false);
++      expect(blockedSale.errorCode).toBe('INVENTORY_PENDING_VERIFICATION');
++
++      api.confirmInventoryVerificationAfterCheck('朝富店長');
++      expect(api.getInventoryVerificationState().inventoryVerified).toBe(true);
+     });
+   });
+ 

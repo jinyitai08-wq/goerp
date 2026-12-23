@@ -1,0 +1,1068 @@
+diff -ruN a/src/App.tsx b/src/App.tsx
+--- a/src/App.tsx	2026-12-21 09:55:41.933130362 +0000
++++ b/src/App.tsx	2026-12-21 09:55:41.893416880 +0000
+@@ -3,30 +3,16 @@
+  * SPDX-License-Identifier: Apache-2.0
+  */
+ 
+-import React, { useState, useEffect, useCallback } from 'react';
+-import { Camera } from 'lucide-react';
++import React, { useState, useEffect, useCallback, Suspense } from 'react';
+ import { Sidebar } from './components/Sidebar';
+ import { Header } from './components/Header';
+ import { MobileBottomNav } from './components/MobileBottomNav';
+-import { CameraScannerModal } from './components/CameraScannerModal';
+-import { HardwareDrawer } from './components/HardwareDrawer';
+ import { BluetoothDisconnectModal } from './components/BluetoothDisconnectModal';
+-import { LabelDesignerModal } from './components/LabelDesignerModal';
+-import { InvoicePrintModal } from './components/InvoicePrintModal';
+-import { AccountLinkModal } from './components/AccountLinkModal';
+-import { UserManualModal, UserManualSectionKey } from './components/UserManualModal';
+-import { BackendSettingsView } from './components/BackendSettingsView';
+-import { DashboardView } from './components/DashboardView';
+-import { PurchaseOrdersView } from './components/PurchaseOrdersView';
+-import { TransfersView } from './components/TransfersView';
+-import { SalesOrdersView } from './components/SalesOrdersView';
+-import { MasterDataView } from './components/MasterDataView';
+-import { AiAdvisorView } from './components/AiAdvisorView';
+-import { ReportsView, ReportsSubTab } from './components/ReportsView';
+-import { AdminAuditLogsView, AdminAuditSubTab } from './components/AdminAuditLogsView';
+-import { CustomerDisplayView } from './components/CustomerDisplayView';
+ import { LoginView } from './components/LoginView';
+ import { ForcePasswordChangeView } from './components/ForcePasswordChangeView';
++import type { UserManualSectionKey } from './components/UserManualModal';
++import type { ReportsSubTab } from './components/ReportsView';
++import type { AdminAuditSubTab } from './components/AdminAuditLogsView';
+ import { ScratchProduct, PurchaseOrder, StoreTransfer, ScratchSale, Store, StoreId, UserAccount, InventoryTransaction } from './types';
+ import { api } from './services/api';
+ import { initializeOfflineSyncLifecycle } from './services/cloudSync';
+@@ -37,7 +23,58 @@
+ import { offlineManager } from './utils/offlineManager';
+ import { INITIAL_USER_ACCOUNTS } from './utils/scratchData';
+ import { ErrorBoundary } from './components/ErrorBoundary';
++import { LazyViewBoundary } from './components/LazyViewBoundary';
+ import { formatTaipeiTimeOnly } from './utils/taipeiTime';
++import {
++  createRetryableLazyComponent,
++  preloadPosChunksForUser
++} from './utils/lazyChunkLoader';
++
++const DashboardLazy = createRetryableLazyComponent('dashboard_view', () =>
++  import('./components/DashboardView').then(m => ({ default: m.DashboardView }))
++);
++const ReportsLazy = createRetryableLazyComponent('reports_view', () =>
++  import('./components/ReportsView').then(m => ({ default: m.ReportsView }))
++);
++const BackendSettingsLazy = createRetryableLazyComponent('backend_settings_view', () =>
++  import('./components/BackendSettingsView').then(m => ({ default: m.BackendSettingsView }))
++);
++const PurchaseOrdersLazy = createRetryableLazyComponent('purchase_orders_view', () =>
++  import('./components/PurchaseOrdersView').then(m => ({ default: m.PurchaseOrdersView }))
++);
++const TransfersLazy = createRetryableLazyComponent('transfers_view', () =>
++  import('./components/TransfersView').then(m => ({ default: m.TransfersView }))
++);
++const SalesOrdersLazy = createRetryableLazyComponent('sales_orders_pos', () =>
++  import('./components/SalesOrdersView').then(m => ({ default: m.SalesOrdersView }))
++);
++const CustomerDisplayLazy = createRetryableLazyComponent('customer_display_view', () =>
++  import('./components/CustomerDisplayView').then(m => ({ default: m.CustomerDisplayView }))
++);
++const AdminAuditLogsLazy = createRetryableLazyComponent('admin_audit_logs_view', () =>
++  import('./components/AdminAuditLogsView').then(m => ({ default: m.AdminAuditLogsView }))
++);
++const MasterDataLazy = createRetryableLazyComponent('master_data_view', () =>
++  import('./components/MasterDataView').then(m => ({ default: m.MasterDataView }))
++);
++const AiAdvisorLazy = createRetryableLazyComponent('ai_advisor_view', () =>
++  import('./components/AiAdvisorView').then(m => ({ default: m.AiAdvisorView }))
++);
++const HardwareDrawerLazy = createRetryableLazyComponent('hardware_drawer_modal', () =>
++  import('./components/HardwareDrawer').then(m => ({ default: m.HardwareDrawer }))
++);
++const LabelDesignerModalLazy = createRetryableLazyComponent('label_designer_modal', () =>
++  import('./components/LabelDesignerModal').then(m => ({ default: m.LabelDesignerModal }))
++);
++const InvoicePrintModalLazy = createRetryableLazyComponent('invoice_print_modal', () =>
++  import('./components/InvoicePrintModal').then(m => ({ default: m.InvoicePrintModal }))
++);
++const AccountLinkModalLazy = createRetryableLazyComponent('account_link_modal', () =>
++  import('./components/AccountLinkModal').then(m => ({ default: m.AccountLinkModal }))
++);
++const UserManualModalLazy = createRetryableLazyComponent('user_manual_modal', () =>
++  import('./components/UserManualModal').then(m => ({ default: m.UserManualModal }))
++);
+ 
+ export default function App() {
+   const [activeTab, setActiveTab] = useState('dashboard');
+@@ -84,9 +121,9 @@
+     };
+   }, []);
+ 
+-  // Mobile / Tablet Responsive Drawer & Camera Scanner
++  // Mobile / Tablet Responsive Drawer & POS Keep-Alive State
+   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
+-  const [isGlobalCameraOpen, setIsGlobalCameraOpen] = useState(false);
++  const [hasActivatedSalesView, setHasActivatedSalesView] = useState(false);
+ 
+   // Linked User Accounts & Multi-Store Authentication
+   const [userAccounts, setUserAccounts] = useState<UserAccount[]>(INITIAL_USER_ACCOUNTS);
+@@ -526,8 +563,7 @@
+     soundManager.playClick();
+   };
+ 
+-  // 依據帳號實際權限 (getAllowedTabs) 控制可存取分頁：
+-  // 分店帳號開放除「分店掃描簽收調撥」與「帳號與權限分配管理」外的所有權限與對應分頁
++  // 依據帳號實際權限 (getAllowedTabs) 控制可存取分頁，並在登入後依 canPOSSale 權限自動預載 POS 模組以確保離線營運已快取
+   useEffect(() => {
+     if (currentUser) {
+       const isAdmin = isSuperAdminAccount(currentUser);
+@@ -540,9 +576,36 @@
+       } else if (activeTab === 'transfers') {
+         setActiveTab('purchases');
+       }
++      void preloadPosChunksForUser(currentUser, [
++        SalesOrdersLazy.preload,
++        InvoicePrintModalLazy.preload
++      ]).catch(err => {
++        console.warn('[POS Preload] Background POS preload deferred:', err);
++      });
++    } else {
++      setHasActivatedSalesView(false);
+     }
+   }, [currentUser, activeTab]);
+ 
++  // 一旦進入 POS 銷售分頁即保持掛載，避免切換分頁查詢或他頁載入重試時清空購物車；切回銷售頁自動還原掃碼輸入焦點
++  useEffect(() => {
++    if (activeTab === 'sales' && currentUser && !currentUser.mustChangePassword) {
++      setHasActivatedSalesView(true);
++      const timer = setTimeout(() => {
++        if (typeof document === 'undefined') return;
++        const activeEl = document.activeElement as HTMLElement | null;
++        if (activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'SELECT')) {
++          return;
++        }
++        const posScanInput = document.querySelector<HTMLInputElement>(
++          '[data-pos-scan-input="true"], input[placeholder*="掃描彩券"], input[placeholder*="掃描條碼"], input[placeholder*="條碼"]'
++        );
++        posScanInput?.focus();
++      }, 60);
++      return () => clearTimeout(timer);
++    }
++  }, [activeTab, currentUser]);
++
+   const handleSelectStoreFilter = (store: StoreId | 'ALL') => {
+     if (!currentUser) return;
+     const isAdmin = isSuperAdminAccount(currentUser);
+@@ -617,16 +680,18 @@
+   if (isCustomerDisplayMode) {
+     return (
+       <ErrorBoundary>
+-        <CustomerDisplayView
+-          isStandalone={true}
+-          products={products}
+-          currentUser={currentUser}
+-          onCloseStandalone={() => {
+-            const url = new URL(window.location.href);
+-            url.searchParams.delete('view');
+-            window.location.href = url.pathname;
+-          }}
+-        />
++        <LazyViewBoundary viewTitle="雙螢幕顧客顯示器" onRetryPreload={CustomerDisplayLazy.preload}>
++          <CustomerDisplayLazy.Component
++            isStandalone={true}
++            products={products}
++            currentUser={currentUser}
++            onCloseStandalone={() => {
++              const url = new URL(window.location.href);
++              url.searchParams.delete('view');
++              window.location.href = url.pathname;
++            }}
++          />
++        </LazyViewBoundary>
+       </ErrorBoundary>
+     );
+   }
+@@ -751,140 +816,162 @@
+           ) : (
+             <>
+               {activeTab === 'dashboard' && (
+-                <DashboardView
+-                  products={products}
+-                  purchaseOrders={purchaseOrders}
+-                  transfers={transfers}
+-                  sales={sales}
+-                  inventoryTransactions={inventoryTransactions}
+-                  currentUser={currentUser}
+-                  lastScannedBarcode={lastScannedBarcode}
+-                  onRefresh={loadData}
+-                  onOpenAccountModal={() => setIsAccountModalOpen(true)}
+-                  onNavigateTab={(tab) => {
+-                    if (tab === 'reports') setReportsInitialSubTab('summary');
+-                    if (tab === 'admin_audit_logs') setAuditInitialSubTab('audit');
+-                    setActiveTab(tab);
+-                  }}
+-                  onOpenStocktakeAudit={() => {
+-                    const isHq = currentUser.role === 'admin' || currentUser.role === 'hq_admin';
+-                    if (isHq) {
+-                      setAuditInitialSubTab('stocktake_audit');
+-                      setActiveTab('admin_audit_logs');
+-                    } else {
+-                      setReportsInitialSubTab('adjustments');
+-                      setActiveTab('reports');
+-                    }
+-                  }}
+-                  onOpenLabelModal={handleOpenLabelModal}
+-                  onSimulateScan={handleSimulateScan}
+-                />
++                <LazyViewBoundary viewTitle="營運總覽儀表板" onRetryPreload={DashboardLazy.preload}>
++                  <DashboardLazy.Component
++                    products={products}
++                    purchaseOrders={purchaseOrders}
++                    transfers={transfers}
++                    sales={sales}
++                    inventoryTransactions={inventoryTransactions}
++                    currentUser={currentUser}
++                    lastScannedBarcode={lastScannedBarcode}
++                    onRefresh={loadData}
++                    onOpenAccountModal={() => setIsAccountModalOpen(true)}
++                    onNavigateTab={(tab) => {
++                      if (tab === 'reports') setReportsInitialSubTab('summary');
++                      if (tab === 'admin_audit_logs') setAuditInitialSubTab('audit');
++                      setActiveTab(tab);
++                    }}
++                    onOpenStocktakeAudit={() => {
++                      const isHq = currentUser.role === 'admin' || currentUser.role === 'hq_admin';
++                      if (isHq) {
++                        setAuditInitialSubTab('stocktake_audit');
++                        setActiveTab('admin_audit_logs');
++                      } else {
++                        setReportsInitialSubTab('adjustments');
++                        setActiveTab('reports');
++                      }
++                    }}
++                    onOpenLabelModal={handleOpenLabelModal}
++                    onSimulateScan={handleSimulateScan}
++                  />
++                </LazyViewBoundary>
+               )}
+ 
+               {activeTab === 'reports' && (
+-                <ReportsView
+-                  sales={sales}
+-                  products={products}
+-                  stores={stores}
+-                  currentUser={currentUser}
+-                  initialSubTab={reportsInitialSubTab}
+-                  onOpenInvoiceModal={handleOpenInvoiceModal}
+-                  onRefreshData={loadData}
+-                />
++                <LazyViewBoundary viewTitle="營收與交班報表中心" onRetryPreload={ReportsLazy.preload}>
++                  <ReportsLazy.Component
++                    sales={sales}
++                    products={products}
++                    stores={stores}
++                    currentUser={currentUser}
++                    initialSubTab={reportsInitialSubTab}
++                    onOpenInvoiceModal={handleOpenInvoiceModal}
++                    onRefreshData={loadData}
++                  />
++                </LazyViewBoundary>
+               )}
+ 
+               {activeTab === 'backend_settings' && (
+-                <BackendSettingsView
+-                  products={products}
+-                  currentUser={currentUser}
+-                  userAccounts={userAccounts}
+-                  stores={stores}
+-                  onRefresh={loadData}
+-                  onRefreshAccounts={loadData}
+-                  onOpenLabelModal={handleOpenLabelModal}
+-                  onSwitchToHqAdmin={handleSwitchToHqAdmin}
+-                />
++                <LazyViewBoundary viewTitle="後台系統與帳號設定" onRetryPreload={BackendSettingsLazy.preload}>
++                  <BackendSettingsLazy.Component
++                    products={products}
++                    currentUser={currentUser}
++                    userAccounts={userAccounts}
++                    stores={stores}
++                    onRefresh={loadData}
++                    onRefreshAccounts={loadData}
++                    onOpenLabelModal={handleOpenLabelModal}
++                    onSwitchToHqAdmin={handleSwitchToHqAdmin}
++                  />
++                </LazyViewBoundary>
+               )}
+ 
+               {activeTab === 'purchases' && (
+-                <PurchaseOrdersView
+-                  purchaseOrders={purchaseOrders}
+-                  products={products}
+-                  currentUser={currentUser}
+-                  onRefresh={loadData}
+-                  onOptimisticProductsUpdate={setProducts}
+-                  onOptimisticPurchaseOrdersUpdate={setPurchaseOrders}
+-                  onOpenLabelModal={handleOpenLabelModal}
+-                  onSwitchToHqAdmin={handleSwitchToHqAdmin}
+-                  localAgentUrl={localAgentUrl}
+-                />
++                <LazyViewBoundary viewTitle="進貨驗收與採購管理" onRetryPreload={PurchaseOrdersLazy.preload}>
++                  <PurchaseOrdersLazy.Component
++                    purchaseOrders={purchaseOrders}
++                    products={products}
++                    currentUser={currentUser}
++                    onRefresh={loadData}
++                    onOptimisticProductsUpdate={setProducts}
++                    onOptimisticPurchaseOrdersUpdate={setPurchaseOrders}
++                    onOpenLabelModal={handleOpenLabelModal}
++                    onSwitchToHqAdmin={handleSwitchToHqAdmin}
++                    localAgentUrl={localAgentUrl}
++                  />
++                </LazyViewBoundary>
+               )}
+ 
+               {activeTab === 'transfers' && (
+-                <TransfersView
+-                  transfers={transfers}
+-                  products={products}
+-                  currentUser={currentUser}
+-                  onRefresh={loadData}
+-                  onOpenLabelModal={handleOpenLabelModal}
+-                />
++                <LazyViewBoundary viewTitle="跨店調撥與簽收" onRetryPreload={TransfersLazy.preload}>
++                  <TransfersLazy.Component
++                    transfers={transfers}
++                    products={products}
++                    currentUser={currentUser}
++                    onRefresh={loadData}
++                    onOpenLabelModal={handleOpenLabelModal}
++                  />
++                </LazyViewBoundary>
+               )}
+ 
+-              {activeTab === 'sales' && (
+-                <SalesOrdersView
+-                  sales={sales}
+-                  products={products}
+-                  currentUser={currentUser}
+-                  onRefresh={loadData}
+-                  onOptimisticProductsUpdate={setProducts}
+-                  onOptimisticSalesUpdate={setSales}
+-                  onOpenInvoiceModal={handleOpenInvoiceModal}
+-                />
++              {(activeTab === 'sales' || hasActivatedSalesView) && (
++                <div className={activeTab === 'sales' ? 'block' : 'hidden'}>
++                  <LazyViewBoundary viewTitle="門市 POS 櫃台銷售收銀" onRetryPreload={SalesOrdersLazy.preload}>
++                    <SalesOrdersLazy.Component
++                      sales={sales}
++                      products={products}
++                      currentUser={currentUser}
++                      onRefresh={loadData}
++                      onOptimisticProductsUpdate={setProducts}
++                      onOptimisticSalesUpdate={setSales}
++                      onOpenInvoiceModal={handleOpenInvoiceModal}
++                    />
++                  </LazyViewBoundary>
++                </div>
+               )}
+ 
+               {activeTab === 'customer_display' && (
+-                <CustomerDisplayView
+-                  isStandalone={false}
+-                  products={products}
+-                  currentUser={currentUser}
+-                  lastScannedBarcode={lastScannedBarcode}
+-                  onPopOut={() => {
+-                    const url = new URL(window.location.href);
+-                    url.searchParams.set('view', 'customer-display');
+-                    const link = document.createElement('a');
+-                    link.href = url.toString();
+-                    link.target = '_blank';
+-                    link.rel = 'noopener noreferrer';
+-                    link.click();
+-                  }}
+-                />
++                <LazyViewBoundary viewTitle="雙螢幕顧客顯示器" onRetryPreload={CustomerDisplayLazy.preload}>
++                  <CustomerDisplayLazy.Component
++                    isStandalone={false}
++                    products={products}
++                    currentUser={currentUser}
++                    lastScannedBarcode={lastScannedBarcode}
++                    onPopOut={() => {
++                      const url = new URL(window.location.href);
++                      url.searchParams.set('view', 'customer-display');
++                      const link = document.createElement('a');
++                      link.href = url.toString();
++                      link.target = '_blank';
++                      link.rel = 'noopener noreferrer';
++                      link.click();
++                    }}
++                  />
++                </LazyViewBoundary>
+               )}
+ 
+               {activeTab === 'admin_audit_logs' && (
+-                <AdminAuditLogsView
+-                  currentUser={currentUser}
+-                  initialSubTab={auditInitialSubTab}
+-                  onRefreshInventory={loadData}
+-                />
++                <LazyViewBoundary viewTitle="操作日誌與盤點稽核" onRetryPreload={AdminAuditLogsLazy.preload}>
++                  <AdminAuditLogsLazy.Component
++                    currentUser={currentUser}
++                    initialSubTab={auditInitialSubTab}
++                    onRefreshInventory={loadData}
++                  />
++                </LazyViewBoundary>
+               )}
+ 
+               {activeTab === 'products' && (
+-                <MasterDataView
+-                  products={products}
+-                  currentUser={currentUser}
+-                  onRefresh={loadData}
+-                  onOpenLabelModal={handleOpenLabelModal}
+-                  onNavigateToSettings={() => setActiveTab('backend_settings')}
+-                />
++                <LazyViewBoundary viewTitle="刮刮樂彩券主檔管理" onRetryPreload={MasterDataLazy.preload}>
++                  <MasterDataLazy.Component
++                    products={products}
++                    currentUser={currentUser}
++                    onRefresh={loadData}
++                    onOpenLabelModal={handleOpenLabelModal}
++                    onNavigateToSettings={() => setActiveTab('backend_settings')}
++                  />
++                </LazyViewBoundary>
+               )}
+ 
+               {activeTab === 'ai_advisor' && (
+-                <AiAdvisorView
+-                  products={products}
+-                  transfers={transfers}
+-                  sales={sales}
+-                  onNavigateTab={setActiveTab}
+-                />
++                <LazyViewBoundary viewTitle="智慧庫存與補貨分析" onRetryPreload={AiAdvisorLazy.preload}>
++                  <AiAdvisorLazy.Component
++                    products={products}
++                    transfers={transfers}
++                    sales={sales}
++                    onNavigateTab={setActiveTab}
++                  />
++                </LazyViewBoundary>
+               )}
+             </>
+           )}
+@@ -892,52 +979,72 @@
+       </div>
+ 
+       {/* Linked Accounts & Multi-Store Management Modal */}
+-      <AccountLinkModal
+-        isOpen={isAccountModalOpen}
+-        onClose={() => setIsAccountModalOpen(false)}
+-        currentUser={currentUser}
+-        userAccounts={userAccounts}
+-        stores={stores}
+-        onSelectUser={(u) => setCurrentUser(u)}
+-        onRefreshAccounts={loadData}
+-        onLogout={handleLogout}
+-      />
++      {isAccountModalOpen && (
++        <Suspense fallback={null}>
++          <AccountLinkModalLazy.Component
++            isOpen={isAccountModalOpen}
++            onClose={() => setIsAccountModalOpen(false)}
++            currentUser={currentUser}
++            userAccounts={userAccounts}
++            stores={stores}
++            onSelectUser={(u) => setCurrentUser(u)}
++            onRefreshAccounts={loadData}
++            onLogout={handleLogout}
++          />
++        </Suspense>
++      )}
+ 
+       {/* Hardware Drawer / Web Serial Controller */}
+-      <HardwareDrawer
+-        isOpen={isHardwareDrawerOpen}
+-        onClose={() => setIsHardwareDrawerOpen(false)}
+-        localAgentUrl={localAgentUrl}
+-        setLocalAgentUrl={setLocalAgentUrl}
+-        isSerialConnected={isSerialConnected}
+-        setIsSerialConnected={setIsSerialConnected}
+-        isAgentConnected={isAgentConnected}
+-        setIsAgentConnected={setIsAgentConnected}
+-      />
++      {isHardwareDrawerOpen && (
++        <Suspense fallback={null}>
++          <HardwareDrawerLazy.Component
++            isOpen={isHardwareDrawerOpen}
++            onClose={() => setIsHardwareDrawerOpen(false)}
++            localAgentUrl={localAgentUrl}
++            setLocalAgentUrl={setLocalAgentUrl}
++            isSerialConnected={isSerialConnected}
++            setIsSerialConnected={setIsSerialConnected}
++            isAgentConnected={isAgentConnected}
++            setIsAgentConnected={setIsAgentConnected}
++          />
++        </Suspense>
++      )}
+ 
+       {/* Industrial Label Designer Modal (TSPL / ZPL) */}
+-      <LabelDesignerModal
+-        isOpen={isLabelModalOpen}
+-        onClose={() => setIsLabelModalOpen(false)}
+-        product={labelProduct}
+-        targetBin={labelTargetBin}
+-        localAgentUrl={localAgentUrl}
+-      />
++      {isLabelModalOpen && (
++        <Suspense fallback={null}>
++          <LabelDesignerModalLazy.Component
++            isOpen={isLabelModalOpen}
++            onClose={() => setIsLabelModalOpen(false)}
++            product={labelProduct}
++            targetBin={labelTargetBin}
++            localAgentUrl={localAgentUrl}
++          />
++        </Suspense>
++      )}
+ 
+       {/* Electronic Invoice (GUI) & Receipt Print Modal */}
+-      <InvoicePrintModal
+-        isOpen={isInvoiceModalOpen}
+-        onClose={() => setIsInvoiceModalOpen(false)}
+-        sale={invoiceSale}
+-        localAgentUrl={localAgentUrl}
+-      />
++      {isInvoiceModalOpen && (
++        <Suspense fallback={null}>
++          <InvoicePrintModalLazy.Component
++            isOpen={isInvoiceModalOpen}
++            onClose={() => setIsInvoiceModalOpen(false)}
++            sale={invoiceSale}
++            localAgentUrl={localAgentUrl}
++          />
++        </Suspense>
++      )}
+ 
+       {/* Comprehensive System User Manual Modal */}
+-      <UserManualModal
+-        isOpen={isUserManualOpen}
+-        onClose={() => setIsUserManualOpen(false)}
+-        initialSection={manualInitialSection}
+-      />
++      {isUserManualOpen && (
++        <Suspense fallback={null}>
++          <UserManualModalLazy.Component
++            isOpen={isUserManualOpen}
++            onClose={() => setIsUserManualOpen(false)}
++            initialSection={manualInitialSection}
++          />
++        </Suspense>
++      )}
+ 
+       {/* Global Prominent Bluetooth Disconnect & Re-Pair Alert Modal */}
+       <BluetoothDisconnectModal
+diff -ruN a/src/components/CameraScannerModal.tsx b/src/components/CameraScannerModal.tsx
+--- a/src/components/CameraScannerModal.tsx	2026-12-21 09:55:41.933068610 +0000
++++ b/src/components/CameraScannerModal.tsx	2026-12-21 09:17:37.008762529 +0000
+@@ -30,7 +30,7 @@
+   ZoomOut,
+   Maximize2
+ } from 'lucide-react';
+-import { BrowserMultiFormatReader, NotFoundException, BarcodeFormat, DecodeHintType } from '@zxing/library';
++import type { BrowserMultiFormatReader } from '@zxing/library';
+ import { soundManager } from '../utils/audio';
+ import { ScratchProduct, StoreId } from '../types';
+ import { api } from '../services/api';
+@@ -158,9 +158,10 @@
+     setBenchmarkSummary(res);
+   }, []);
+ 
+-  // Initialize Barcode Reader with optimized hints for Taiwan Lottery Scratch tickets & Micro DataMatrix
+-  const getCodeReader = useCallback(() => {
++  // Initialize Barcode Reader lazily ONLY when camera modal is opened, keeping @zxing/library out of POS & entry bundles
++  const getCodeReader = useCallback(async (): Promise<BrowserMultiFormatReader> => {
+     if (!codeReaderRef.current) {
++      const { BrowserMultiFormatReader: ZXingReader, BarcodeFormat, DecodeHintType } = await import('@zxing/library');
+       const hints = new Map();
+       hints.set(DecodeHintType.POSSIBLE_FORMATS, [
+         BarcodeFormat.DATA_MATRIX,
+@@ -175,7 +176,7 @@
+         BarcodeFormat.PDF_417
+       ]);
+       hints.set(DecodeHintType.TRY_HARDER, true);
+-      codeReaderRef.current = new BrowserMultiFormatReader(hints, 180);
++      codeReaderRef.current = new ZXingReader(hints, 180);
+     }
+     return codeReaderRef.current;
+   }, []);
+@@ -440,11 +441,12 @@
+ 
+         // 1. ZXing MultiFormat continuous decoding via decodeFromStream
+         try {
+-          const reader = getCodeReader();
++          const reader = await getCodeReader();
++          if (!isMounted || !isScanningActiveRef.current) return;
+           reader.decodeFromStream(
+             stream,
+             videoRef.current,
+-            (result, err) => {
++            (result) => {
+               if (!isScanningActiveRef.current) return;
+               if (result && result.getText()) {
+                 const text = result.getText().trim();
+@@ -547,7 +549,7 @@
+   ): Promise<string | null> => {
+     const nw = img.naturalWidth || img.width || 1280;
+     const nh = img.naturalHeight || img.height || 720;
+-    const reader = getCodeReader();
++    const reader = await getCodeReader();
+ 
+     const hasNative = typeof window !== 'undefined' && 'BarcodeDetector' in window;
+     const detector = hasNative
+diff -ruN a/src/components/LazyViewBoundary.tsx b/src/components/LazyViewBoundary.tsx
+--- a/src/components/LazyViewBoundary.tsx	1970-01-01 00:00:00.000000000 +0000
++++ b/src/components/LazyViewBoundary.tsx	2026-12-21 09:16:49.001306755 +0000
+@@ -0,0 +1,142 @@
++import React, { Component, ErrorInfo, ReactNode, Suspense } from 'react';
++import { AlertTriangle, RefreshCw } from 'lucide-react';
++import { ChunkLoadFailureError } from '../utils/lazyChunkLoader';
++
++interface LazyViewBoundaryProps {
++  viewTitle: string;
++  onRetryPreload?: () => Promise<unknown>;
++  children: ReactNode;
++}
++
++interface LazyViewBoundaryState {
++  hasError: boolean;
++  error: Error | null;
++  retryEpoch: number;
++  isRetrying: boolean;
++}
++
++class LocalChunkErrorBoundary extends Component<
++  LazyViewBoundaryProps & { onRetryClick: () => Promise<void>; retryEpoch: number; isRetrying: boolean },
++  { hasError: boolean; error: Error | null }
++> {
++  state: { hasError: boolean; error: Error | null } = {
++    hasError: false,
++    error: null
++  };
++
++  static getDerivedStateFromError(error: Error) {
++    return { hasError: true, error };
++  }
++
++  componentDidCatch(error: Error, info: ErrorInfo) {
++    console.warn(`[LazyViewBoundary] Failed loading view "${this.props.viewTitle}":`, error, info);
++  }
++
++  componentDidUpdate(prevProps: { retryEpoch: number; viewTitle: string }) {
++    if (prevProps.retryEpoch !== this.props.retryEpoch || prevProps.viewTitle !== this.props.viewTitle) {
++      if (this.state.hasError) {
++        this.setState({ hasError: false, error: null });
++      }
++    }
++  }
++
++  render() {
++    if (this.state.hasError) {
++      const isSkew = this.state.error instanceof ChunkLoadFailureError && this.state.error.isVersionSkewLikely;
++      return (
++        <div className="bg-white border border-amber-200 rounded-2xl p-6 shadow-sm max-w-xl mx-auto my-8 space-y-4">
++          <div className="flex items-start gap-3">
++            <div className="w-10 h-10 rounded-xl bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
++              <AlertTriangle className="w-5 h-5" />
++            </div>
++            <div className="space-y-1">
++              <h3 className="text-sm font-bold text-slate-900">
++                「{this.props.viewTitle}」分頁模組載入未完成
++              </h3>
++              <p className="text-xs text-slate-600 leading-relaxed">
++                {this.state.error?.message || '網路連線不穩或模組尚未快取，購物車與既有本機資料均已安全保留。'}
++              </p>
++            </div>
++          </div>
++
++          <div className="flex flex-wrap items-center gap-2.5 pt-1">
++            <button
++              type="button"
++              disabled={this.props.isRetrying}
++              onClick={() => {
++                void this.props.onRetryClick();
++              }}
++              className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1.5 transition cursor-pointer"
++            >
++              <RefreshCw className={`w-3.5 h-3.5 ${this.props.isRetrying ? 'animate-spin' : ''}`} />
++              <span>{this.props.isRetrying ? '正在重新載入模組...' : '重試載入此分頁'}</span>
++            </button>
++
++            {isSkew && typeof window !== 'undefined' && (
++              <button
++                type="button"
++                onClick={() => window.location.reload()}
++                className="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition cursor-pointer"
++              >
++                重新整理取得新版程式
++              </button>
++            )}
++          </div>
++        </div>
++      );
++    }
++
++    return this.props.children;
++  }
++}
++
++export const LazyViewBoundary: React.FC<LazyViewBoundaryProps> = ({
++  viewTitle,
++  onRetryPreload,
++  children
++}) => {
++  const [state, setState] = React.useState<LazyViewBoundaryState>({
++    hasError: false,
++    error: null,
++    retryEpoch: 0,
++    isRetrying: false
++  });
++
++  const handleRetry = async () => {
++    setState(prev => ({ ...prev, isRetrying: true }));
++    try {
++      if (onRetryPreload) {
++        await onRetryPreload();
++      }
++    } catch {
++      // Boundary will catch again if still unavailable
++    } finally {
++      setState(prev => ({
++        ...prev,
++        isRetrying: false,
++        retryEpoch: prev.retryEpoch + 1
++      }));
++    }
++  };
++
++  return (
++    <LocalChunkErrorBoundary
++      viewTitle={viewTitle}
++      onRetryPreload={onRetryPreload}
++      onRetryClick={handleRetry}
++      retryEpoch={state.retryEpoch}
++      isRetrying={state.isRetrying}
++    >
++      <Suspense
++        fallback={
++          <div className="flex flex-col items-center justify-center min-h-[42vh] space-y-2.5 bg-white/60 rounded-2xl border border-slate-200/70 p-6">
++            <div className="w-7 h-7 border-3 border-blue-600 border-t-transparent rounded-full animate-spin" />
++            <p className="text-xs text-slate-600 font-medium">正在載入「{viewTitle}」畫面模組...</p>
++          </div>
++        }
++      >
++        {children}
++      </Suspense>
++    </LocalChunkErrorBoundary>
++  );
++};
+diff -ruN a/src/components/ReportExportModal.tsx b/src/components/ReportExportModal.tsx
+--- a/src/components/ReportExportModal.tsx	2026-12-21 09:55:41.932984369 +0000
++++ b/src/components/ReportExportModal.tsx	2026-12-21 09:16:56.390984451 +0000
+@@ -19,8 +19,6 @@
+   FileSpreadsheet,
+   FileType
+ } from 'lucide-react';
+-import jsPDF from 'jspdf';
+-import html2canvas from 'html2canvas';
+ import { ScratchSale, ScratchProduct, Store, StoreId, UserAccount } from '../types';
+ import { audioFeedback } from '../utils/audio';
+ import { canUserViewCostAndProfit } from '../services/permissions';
+@@ -301,6 +299,12 @@
+       const storeNameClean = selectedStore === 'ALL' ? '全體門市' : selectedStore === 'HQ' ? '總店' : selectedStore === 'BRANCH_A' ? '分店A' : '分店B';
+       const fileName = `台灣彩券_${dimension === 'day' ? '日報表' : dimension === 'month' ? '月報表' : '年報表'}_${periodLabel}_${storeNameClean}.pdf`;
+ 
++      // 按下匯出時才動態載入 PDF 與畫面擷取套件，避免首屏或開啟報表頁時預先下載大體積套件
++      const [{ default: jsPDF }, { default: html2canvas }] = await Promise.all([
++        import('jspdf'),
++        import('html2canvas')
++      ]);
++
+       // Use html2canvas to capture the high-res element
+       const canvas = await html2canvas(element, {
+         scale: 2, // high DPI
+diff -ruN a/src/__tests__/R7-p0-ops-and-perf-20261221.test.ts b/src/__tests__/R7-p0-ops-and-perf-20261221.test.ts
+--- a/src/__tests__/R7-p0-ops-and-perf-20261221.test.ts	2026-12-21 09:56:10.524493057 +0000
++++ b/src/__tests__/R7-p0-ops-and-perf-20261221.test.ts	2026-12-21 09:56:10.555703213 +0000
+@@ -12,7 +12,15 @@
+   executeAtomicCloudMutation,
+   reconcilePendingAtomicOps
+ } from '../services/cloudSync';
+-import { ScratchSale } from '../types';
++import { ScratchSale, UserAccount } from '../types';
++import {
++  ChunkLoadFailureError,
++  createRetryableLazyComponent,
++  getChunkPreloadDiagnostics,
++  preloadPosChunksForUser,
++  resetChunkPreloadStateForTest,
++  shouldPreloadPosForUser
++} from '../utils/lazyChunkLoader';
+ 
+ class MemoryStorage implements Storage {
+   private store = new Map<string, string>();
+@@ -612,4 +620,114 @@
+       expect(statusAfterFailedWrite.lastSuccessTime).toBe(frozenSuccessTime);
+     });
+   });
++
++  describe('Batch 1: 畫面分包重試保護與按權限登入後預載 POS', () => {
++    beforeEach(() => {
++      resetChunkPreloadStateForTest();
++    });
++
++    it('createRetryableLazyComponent 遇到暫時性載入失敗自動重試成功，版本切換連續失敗則拋出 ChunkLoadFailureError', async () => {
++      let attemptCount = 0;
++      const DummyComponent = () => null;
++      const handle = createRetryableLazyComponent(
++        'sales_orders_pos',
++        async () => {
++          attemptCount += 1;
++          if (attemptCount === 1) {
++            throw new Error('Failed to fetch dynamically imported module: /assets/SalesOrdersView.js');
++          }
++          return { default: DummyComponent };
++        },
++        { retryDelayMs: 5 }
++      );
++
++      expect(handle.isCached()).toBe(false);
++      const mod = await handle.preload();
++      expect(mod.default).toBe(DummyComponent);
++      expect(attemptCount).toBe(2);
++      expect(handle.isCached()).toBe(true);
++
++      const brokenHandle = createRetryableLazyComponent(
++        'reports_view',
++        async () => {
++          throw new Error('Failed to fetch dynamically imported module: /assets/ReportsView-oldhash.js');
++        },
++        { retryDelayMs: 5 }
++      );
++
++      await expect(brokenHandle.preload()).rejects.toBeInstanceOf(ChunkLoadFailureError);
++      try {
++        await brokenHandle.preload();
++      } catch (err) {
++        expect(err).toBeInstanceOf(ChunkLoadFailureError);
++        expect((err as ChunkLoadFailureError).isVersionSkewLikely).toBe(true);
++      }
++    });
++
++    it('登入後僅對具備 canPOSSale 權限且無需強制改密碼之帳號預載 POS 模組，確保離線營運前快取就緒', async () => {
++      const noPosUser: UserAccount = {
++        id: 'u-auditor',
++        username: 'auditor01',
++        name: '財務稽核員',
++        title: '財務稽核員',
++        role: 'staff',
++        storeId: 'HQ',
++        storeName: '總店',
++        avatarColor: '#3B82F6',
++        phone: '04-22550000',
++        email: 'auditor01@example.com',
++        lastLogin: '2026-12-21 09:00:00',
++        isActive: true,
++        permissions: {
++          canConfigureBackend: false,
++          canCreatePO: false,
++          canReceivePO: false,
++          canDispatchTransfer: false,
++          canReceiveTransfer: false,
++          canPOSSale: false,
++          canStocktake: false,
++          canManageAccounts: false,
++          canViewReports: true,
++          canDeleteRecords: false
++        }
++      };
++
++      const posCashier: UserAccount = {
++        ...noPosUser,
++        id: 'u-cashier-a',
++        username: 'cashier_a',
++        name: '朝富櫃台A',
++        storeId: 'BRANCH_A',
++        storeName: '台中朝富店',
++        permissions: {
++          ...noPosUser.permissions,
++          canPOSSale: true
++        }
++      };
++
++      const mustChangePwUser: UserAccount = {
++        ...posCashier,
++        id: 'u-temp-pw',
++        mustChangePassword: true
++      };
++
++      expect(shouldPreloadPosForUser(noPosUser)).toBe(false);
++      expect(shouldPreloadPosForUser(mustChangePwUser)).toBe(false);
++      expect(shouldPreloadPosForUser(posCashier)).toBe(true);
++
++      const DummyPos = () => null;
++      const DummyPrint = () => null;
++      const posLazy = createRetryableLazyComponent('sales_orders_pos', async () => ({ default: DummyPos }), { retryDelayMs: 1 });
++      const printLazy = createRetryableLazyComponent('invoice_print_modal', async () => ({ default: DummyPrint }), { retryDelayMs: 1 });
++
++      const skipped = await preloadPosChunksForUser(noPosUser, [posLazy.preload, printLazy.preload]);
++      expect(skipped.preloaded).toBe(false);
++      expect(getChunkPreloadDiagnostics().isPosOfflineReady).toBe(false);
++
++      const preloaded = await preloadPosChunksForUser(posCashier, [posLazy.preload, printLazy.preload]);
++      expect(preloaded.preloaded).toBe(true);
++      expect(getChunkPreloadDiagnostics().isPosOfflineReady).toBe(true);
++      expect(getChunkPreloadDiagnostics().posPreloadedForUser).toBe('u-cashier-a');
++    });
++  });
+ });
+diff -ruN a/src/utils/lazyChunkLoader.ts b/src/utils/lazyChunkLoader.ts
+--- a/src/utils/lazyChunkLoader.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/utils/lazyChunkLoader.ts	2026-12-21 09:16:45.986972199 +0000
+@@ -0,0 +1,133 @@
++import React from 'react';
++import { UserAccount } from '../types';
++import { isSuperAdminAccount } from '../services/permissions';
++
++const loadedChunkIds = new Set<string>();
++const inFlightPreloads = new Map<string, Promise<unknown>>();
++let posPreloadCompletedForUserId: string | null = null;
++
++export class ChunkLoadFailureError extends Error {
++  public readonly chunkId: string;
++  public readonly isVersionSkewLikely: boolean;
++  public readonly causeError: unknown;
++
++  constructor(chunkId: string, causeError: unknown) {
++    const rawMsg = causeError instanceof Error ? causeError.message : String(causeError || 'CHUNK_LOAD_FAILED');
++    const isSkew =
++      rawMsg.includes('Failed to fetch dynamically imported module') ||
++      rawMsg.includes('Importing a module script failed') ||
++      rawMsg.includes('error loading dynamically imported module') ||
++      rawMsg.includes('ChunkLoadError');
++    super(
++      isSkew
++        ? `畫面模組 (${chunkId}) 版本已更新或網路暫時中斷，請點擊重試或重新整理取得最新版本。`
++        : `畫面模組 (${chunkId}) 載入失敗：${rawMsg}`
++    );
++    this.name = 'ChunkLoadFailureError';
++    this.chunkId = chunkId;
++    this.isVersionSkewLikely = isSkew;
++    this.causeError = causeError;
++  }
++}
++
++export interface RetryableLazyHandle<T extends React.ComponentType<any>> {
++  chunkId: string;
++  Component: React.LazyExoticComponent<T>;
++  preload: () => Promise<{ default: T }>;
++  isCached: () => boolean;
++}
++
++export function createRetryableLazyComponent<T extends React.ComponentType<any>>(
++  chunkId: string,
++  importer: () => Promise<{ default: T }>,
++  options?: { retryDelayMs?: number }
++): RetryableLazyHandle<T> {
++  const retryDelayMs = options?.retryDelayMs ?? 180;
++  let resolvedModule: { default: T } | null = null;
++
++  const loadWithRetry = async (): Promise<{ default: T }> => {
++    if (resolvedModule) {
++      loadedChunkIds.add(chunkId);
++      return resolvedModule;
++    }
++    const existing = inFlightPreloads.get(chunkId) as Promise<{ default: T }> | undefined;
++    if (existing) {
++      return existing;
++    }
++
++    const task = (async () => {
++      try {
++        const mod = await importer();
++        resolvedModule = mod;
++        loadedChunkIds.add(chunkId);
++        return mod;
++      } catch (firstErr) {
++        await new Promise(resolve => setTimeout(resolve, retryDelayMs));
++        try {
++          const mod = await importer();
++          resolvedModule = mod;
++          loadedChunkIds.add(chunkId);
++          return mod;
++        } catch (secondErr) {
++          throw new ChunkLoadFailureError(chunkId, secondErr || firstErr);
++        }
++      } finally {
++        inFlightPreloads.delete(chunkId);
++      }
++    })();
++
++    inFlightPreloads.set(chunkId, task);
++    return task;
++  };
++
++  return {
++    chunkId,
++    Component: React.lazy(loadWithRetry),
++    preload: loadWithRetry,
++    isCached: () => loadedChunkIds.has(chunkId)
++  };
++}
++
++export function shouldPreloadPosForUser(user: UserAccount | null | undefined): boolean {
++  if (!user || user.mustChangePassword) return false;
++  if (isSuperAdminAccount(user)) return true;
++  return Boolean(user.permissions?.canPOSSale);
++}
++
++export async function preloadPosChunksForUser(
++  user: UserAccount | null | undefined,
++  posPreloaders: Array<() => Promise<unknown>>
++): Promise<{ preloaded: boolean; reason: string; cachedChunks: string[] }> {
++  if (!shouldPreloadPosForUser(user)) {
++    return {
++      preloaded: false,
++      reason: 'USER_NO_POS_PERMISSION',
++      cachedChunks: Array.from(loadedChunkIds)
++    };
++  }
++  await Promise.all(posPreloaders.map(fn => fn()));
++  posPreloadCompletedForUserId = user?.id || user?.username || 'pos_user';
++  return {
++    preloaded: true,
++    reason: 'POS_PRELOADED_FOR_OFFLINE_READY',
++    cachedChunks: Array.from(loadedChunkIds)
++  };
++}
++
++export function getChunkPreloadDiagnostics(): {
++  loadedChunks: string[];
++  isPosOfflineReady: boolean;
++  posPreloadedForUser: string | null;
++} {
++  return {
++    loadedChunks: Array.from(loadedChunkIds),
++    isPosOfflineReady: loadedChunkIds.has('sales_orders_pos'),
++    posPreloadedForUser: posPreloadCompletedForUserId
++  };
++}
++
++export function resetChunkPreloadStateForTest(): void {
++  loadedChunkIds.clear();
++  inFlightPreloads.clear();
++  posPreloadCompletedForUserId = null;
++}

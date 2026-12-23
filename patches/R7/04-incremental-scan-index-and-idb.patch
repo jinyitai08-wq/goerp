@@ -1,0 +1,3002 @@
+diff -ruN a/src/services/api.ts b/src/services/api.ts
+--- a/src/services/api.ts	2026-12-21 10:16:06.606875201 +0000
++++ b/src/services/api.ts	2026-12-21 10:16:06.525653034 +0000
+@@ -149,6 +149,27 @@
+ import { offlineManager } from '../utils/offlineManager';
+ import { stableStringifyForBackup, computeDeterministicChecksumHex } from '../utils/systemBackup';
+ import {
++  getOrBuildSoldStatusSnapshot,
++  getOrBuildProductBarcodeSnapshot,
++  applyIncrementalSaleToScanIndex,
++  applyIncrementalVoidToScanIndex,
++  applyIncrementalReturnOrRestockToScanIndex,
++  applyCrossTabDeltaToScanIndex,
++  rebuildSoldStatusIndexAtomicSwap,
++  getCachedSalesSnapshotIfRawMatches,
++  isScanIndexReady,
++  setScanIndexReadinessState,
++  getScanIndexDiagnostics,
++  resetIncrementalScanIndexForTest,
++  type ScanIndexReadiness,
++  type ScanIndexDiagnostics
++} from './incrementalScanIndex';
++import {
++  migrateHistoricalSalesToIndexedDbInBatches,
++  queryHistoricalSalesFromIdb,
++  rollbackHistoricalSalesMigration
++} from './historicalSalesIdb';
++import {
+   isIndexedDbAvailable,
+   idbSaveDrRestoreJournal,
+   idbLoadDrRestoreJournal,
+@@ -466,7 +487,7 @@
+     }
+   }
+ 
+-  cachedBarcodeIndexState = null;
++  resetIncrementalScanIndexForTest();
+ 
+   if (unrecoveredModules.length > 0) {
+     const failedAt = drRecoveryLockState?.failedAt || new Date().toISOString();
+@@ -2258,7 +2279,16 @@
+   }
+ 
+   if (releasedCount > 0) {
++    const prevSoldRaw = globalThis.localStorage?.getItem(STORAGE_KEYS.SOLD_TICKETS) ?? null;
+     setLocalItem(STORAGE_KEYS.SOLD_TICKETS, soldTickets);
++    applyIncrementalReturnOrRestockToScanIndex({
++      ticketSerials: Array.from(serialSet),
++      bookSerials: Array.from(bookSet),
++      docNo: params.docNo,
++      restockedAt: nowIso,
++      prevSoldRaw,
++      soldRaw: globalThis.localStorage?.getItem(STORAGE_KEYS.SOLD_TICKETS) ?? null
++    });
+     saveCloudDataImmediate('sold_tickets', soldTickets).catch(() => {});
+   }
+   return releasedCount;
+@@ -2646,139 +2676,53 @@
+ }
+ 
+ // ============================================================================
+-// O(1) 記憶體條碼與已售票號快取索引 (自動隨 localStorage 字串參考變更即時更新，零重複 JSON.parse)
++// 版本化增量 O(k) 條碼與已售票號索引 (成交、沖正、退貨、跨分頁增量更新；僅冷啟動或版本缺漏時整批重建)
+ // ============================================================================
+-let cachedBarcodeIndexState: {
+-  prodsRaw: string | null;
+-  posRaw: string | null;
+-  trsRaw: string | null;
+-  products: ScratchProduct[];
+-  index: ProductBarcodeIndex;
+-} | null = null;
+-
+ function getFastBarcodeIndex(): { products: ScratchProduct[]; index: ProductBarcodeIndex } {
+   const prodsRaw = globalThis.localStorage?.getItem(STORAGE_KEYS.PRODUCTS) ?? null;
+   const posRaw = globalThis.localStorage?.getItem(STORAGE_KEYS.PURCHASE_ORDERS) ?? null;
+   const trsRaw = globalThis.localStorage?.getItem(STORAGE_KEYS.TRANSFERS) ?? null;
+ 
+-  if (
+-    cachedBarcodeIndexState &&
+-    cachedBarcodeIndexState.prodsRaw === prodsRaw &&
+-    cachedBarcodeIndexState.posRaw === posRaw &&
+-    cachedBarcodeIndexState.trsRaw === trsRaw
+-  ) {
+-    return { products: cachedBarcodeIndexState.products, index: cachedBarcodeIndexState.index };
+-  }
+-
+-  const rawProducts = getLocalItem<ScratchProduct[]>(STORAGE_KEYS.PRODUCTS, INITIAL_SCRATCH_PRODUCTS);
+-  const healedRes = healLegacyActiveProductExpiry(rawProducts);
+-  const products = healedRes.products;
+-  if (healedRes.healed) {
+-    setLocalItem(STORAGE_KEYS.PRODUCTS, products);
+-  }
+-  const pos = getLocalItem<PurchaseOrder[]>(STORAGE_KEYS.PURCHASE_ORDERS, INITIAL_PURCHASE_ORDERS);
+-  const transfers = getLocalItem<StoreTransfer[]>(STORAGE_KEYS.TRANSFERS, INITIAL_TRANSFERS);
+-  const index = buildProductBarcodeCache(products, pos, transfers);
+-
+-  cachedBarcodeIndexState = {
+-    prodsRaw: globalThis.localStorage?.getItem(STORAGE_KEYS.PRODUCTS) ?? prodsRaw,
++  const snapshot = getOrBuildProductBarcodeSnapshot({
++    prodsRaw,
+     posRaw,
+     trsRaw,
+-    products,
+-    index
+-  };
+-  return { products, index };
+-}
++    loadArrays: () => {
++      const rawProducts = getLocalItem<ScratchProduct[]>(STORAGE_KEYS.PRODUCTS, INITIAL_SCRATCH_PRODUCTS);
++      const healedRes = healLegacyActiveProductExpiry(rawProducts);
++      const products = healedRes.products;
++      if (healedRes.healed) {
++        setLocalItem(STORAGE_KEYS.PRODUCTS, products);
++      }
++      const purchaseOrders = getLocalItem<PurchaseOrder[]>(STORAGE_KEYS.PURCHASE_ORDERS, INITIAL_PURCHASE_ORDERS);
++      const transfers = getLocalItem<StoreTransfer[]>(STORAGE_KEYS.TRANSFERS, INITIAL_TRANSFERS);
++      return {
++        products,
++        purchaseOrders,
++        transfers,
++        finalProdsRaw: globalThis.localStorage?.getItem(STORAGE_KEYS.PRODUCTS) ?? prodsRaw
++      };
++    }
++  });
+ 
+-let cachedSoldStatusIndexState: {
+-  soldRaw: string | null;
+-  salesRaw: string | null;
+-  txsRaw: string | null;
+-  soldTickets: SoldTicketRecord[];
+-  sales: ScratchSale[];
+-  inventoryTxList: InventoryTransaction[];
+-  soldBySerial: Map<string, SoldTicketRecord[]>;
+-  soldByRawBarcode: Map<string, SoldTicketRecord[]>;
+-  soldByBookSerial: Map<string, SoldTicketRecord[]>;
+-  activeSaleByTicket: Map<string, ScratchSale>;
+-  activeSaleByWholeBook: Map<string, { sale: ScratchSale; itemBarcode?: string }>;
+-} | null = null;
++  return { products: snapshot.products, index: snapshot.index };
++}
+ 
+ function getFastSoldStatusIndex() {
+   const soldRaw = globalThis.localStorage?.getItem(STORAGE_KEYS.SOLD_TICKETS) ?? null;
+   const salesRaw = globalThis.localStorage?.getItem(STORAGE_KEYS.SALES) ?? null;
+   const txsRaw = globalThis.localStorage?.getItem(STORAGE_KEYS.INVENTORY_TX) ?? null;
+ 
+-  if (
+-    cachedSoldStatusIndexState &&
+-    cachedSoldStatusIndexState.soldRaw === soldRaw &&
+-    cachedSoldStatusIndexState.salesRaw === salesRaw &&
+-    cachedSoldStatusIndexState.txsRaw === txsRaw
+-  ) {
+-    return cachedSoldStatusIndexState;
+-  }
+-
+-  const soldTickets = getLocalItem<SoldTicketRecord[]>(STORAGE_KEYS.SOLD_TICKETS, []);
+-  const sales = getLocalItem<ScratchSale[]>(STORAGE_KEYS.SALES, INITIAL_SALES);
+-  const inventoryTxList = getLocalItem<InventoryTransaction[]>(STORAGE_KEYS.INVENTORY_TX, INITIAL_INVENTORY_TRANSACTIONS);
+-
+-  const soldBySerial = new Map<string, SoldTicketRecord[]>();
+-  const soldByRawBarcode = new Map<string, SoldTicketRecord[]>();
+-  const soldByBookSerial = new Map<string, SoldTicketRecord[]>();
+-
+-  const pushMapItem = <K, V>(m: Map<K, V[]>, key: K | undefined, val: V) => {
+-    if (!key) return;
+-    const arr = m.get(key);
+-    if (arr) arr.push(val);
+-    else m.set(key, [val]);
+-  };
+-
+-  for (const st of soldTickets) {
+-    if (!st || (st.status !== 'SOLD' && st.status !== 'DAMAGED_LOCKED')) continue;
+-    pushMapItem(soldBySerial, st.serial, st);
+-    pushMapItem(soldByRawBarcode, st.rawBarcode, st);
+-    pushMapItem(soldByBookSerial, st.bookSerial, st);
+-  }
+-
+-  const activeSaleByTicket = new Map<string, ScratchSale>();
+-  const activeSaleByWholeBook = new Map<string, { sale: ScratchSale; itemBarcode?: string }>();
+-
+-  for (const sale of sales) {
+-    if (!sale || sale.status === 'voided') continue;
+-    if (Array.isArray(sale.ticketSerials)) {
+-      for (const ts of sale.ticketSerials) {
+-        if (ts && !activeSaleByTicket.has(ts)) activeSaleByTicket.set(ts, sale);
+-      }
+-    }
+-    for (const sItem of sale.items || []) {
+-      if (sItem.ticketSerial && !activeSaleByTicket.has(sItem.ticketSerial)) {
+-        activeSaleByTicket.set(sItem.ticketSerial, sale);
+-      }
+-      if (Array.isArray(sItem.ticketSerials)) {
+-        for (const ts of sItem.ticketSerials) {
+-          if (ts && !activeSaleByTicket.has(ts)) activeSaleByTicket.set(ts, sale);
+-        }
+-      }
+-      if (sItem.saleType === 'whole_book' && sItem.bookSerial && !activeSaleByWholeBook.has(sItem.bookSerial)) {
+-        activeSaleByWholeBook.set(sItem.bookSerial, { sale, itemBarcode: sItem.barcode });
+-      }
+-    }
+-  }
+-
+-  cachedSoldStatusIndexState = {
++  return getOrBuildSoldStatusSnapshot({
+     soldRaw,
+     salesRaw,
+     txsRaw,
+-    soldTickets,
+-    sales,
+-    inventoryTxList,
+-    soldBySerial,
+-    soldByRawBarcode,
+-    soldByBookSerial,
+-    activeSaleByTicket,
+-    activeSaleByWholeBook
+-  };
+-  return cachedSoldStatusIndexState;
++    loadArrays: () => ({
++      soldTickets: getLocalItem<SoldTicketRecord[]>(STORAGE_KEYS.SOLD_TICKETS, []),
++      sales: getLocalItem<ScratchSale[]>(STORAGE_KEYS.SALES, INITIAL_SALES),
++      inventoryTxList: getLocalItem<InventoryTransaction[]>(STORAGE_KEYS.INVENTORY_TX, INITIAL_INVENTORY_TRANSACTIONS)
++    })
++  });
+ }
+ 
+ /** 儲存帳號清單：本機整份更新，雲端只套用這次改過的欄位 */
+@@ -7455,7 +7399,9 @@
+   // 4. 門市刮刮樂櫃台銷售 (Retail POS Sales) - 支援分店及總店非管理員/收銀員銷售並依條碼即時扣庫存 (ACID 交易鎖保護)
+   // P0-1: 純讀取查詢嚴禁改寫本機或雲端歷史帳款（含指定差額單 sale-rec-chaofu-20261202-8100）
+   getSales: async (): Promise<ScratchSale[]> => {
+-    const raw = getLocalItem<ScratchSale[]>(STORAGE_KEYS.SALES, INITIAL_SALES);
++    const currentSalesRaw = globalThis.localStorage?.getItem(STORAGE_KEYS.SALES) ?? null;
++    const cachedSnapshot = getCachedSalesSnapshotIfRawMatches(currentSalesRaw);
++    const raw = cachedSnapshot ?? getLocalItem<ScratchSale[]>(STORAGE_KEYS.SALES, INITIAL_SALES);
+     return (Array.isArray(raw) ? raw : [])
+       .filter((s): s is ScratchSale => Boolean(s && typeof s === 'object' && s.id))
+       .map(s => ({
+@@ -7639,7 +7585,35 @@
+       };
+     }
+ 
+-    const { products, index: prodIndex } = getFastBarcodeIndex();
++    const readinessCheck = isScanIndexReady();
++    if (!readinessCheck.ready) {
++      return {
++        isBlocked: true,
++        isSold: false,
++        errorCode: 'SCAN_INDEX_NOT_READY',
++        canonicalSerial: clean,
++        title: '掃碼索引尚未就緒（安全阻擋）',
++        message: `【安全防呆阻擋：掃碼索引尚未就緒】目前票號防重索引狀態為「${readinessCheck.state}」(${readinessCheck.reason || '索引準備中'})，為防止未知票號誤判為可售並造成重複銷售，系統強制阻擋刷入，請待索引就緒後再試！`
++      };
++    }
++
++    let barcodeSnap: ReturnType<typeof getFastBarcodeIndex>;
++    let soldSnap: ReturnType<typeof getFastSoldStatusIndex>;
++    try {
++      barcodeSnap = getFastBarcodeIndex();
++      soldSnap = getFastSoldStatusIndex();
++    } catch (err: any) {
++      return {
++        isBlocked: true,
++        isSold: false,
++        errorCode: 'SCAN_INDEX_NOT_READY',
++        canonicalSerial: clean,
++        title: '掃碼索引異常（安全阻擋）',
++        message: `【安全防呆阻擋：掃碼索引尚未就緒】票號防重索引初始化或重建異常 (${err?.message || 'INDEX_UNAVAILABLE'})，未知票號不得視為可售！`
++      };
++    }
++
++    const { products, index: prodIndex } = barcodeSnap;
+     const {
+       soldTickets,
+       sales,
+@@ -7649,7 +7623,7 @@
+       soldByBookSerial,
+       activeSaleByTicket,
+       activeSaleByWholeBook
+-    } = getFastSoldStatusIndex();
++    } = soldSnap;
+ 
+     const parsed = parseTaiwanLotteryBarcode(clean, products);
+     const prod =
+@@ -7950,8 +7924,18 @@
+         };
+       }
+     }
++    const scanReadiness = isScanIndexReady();
++    if (!scanReadiness.ready) {
++      return {
++        ok: false,
++        errorCode: 'SCAN_INDEX_NOT_READY',
++        message: `【安全防呆阻擋：掃碼索引尚未就緒】目前票號防重索引狀態為「${scanReadiness.state}」(${scanReadiness.reason || '索引重建中'})，未知票號不得視為可售，請待索引就緒後再結帳。`
++      };
++    }
+     return withAcidTransactionLock(async () => {
+-      const sales = getLocalItem<ScratchSale[]>(STORAGE_KEYS.SALES, INITIAL_SALES);
++      const salesRawAtStart = globalThis.localStorage?.getItem(STORAGE_KEYS.SALES) ?? null;
++      const cachedSalesAtStart = getCachedSalesSnapshotIfRawMatches(salesRawAtStart);
++      const sales = cachedSalesAtStart ? [...cachedSalesAtStart] : getLocalItem<ScratchSale[]>(STORAGE_KEYS.SALES, INITIAL_SALES);
+       const rawProducts = getLocalItem<ScratchProduct[]>(STORAGE_KEYS.PRODUCTS, INITIAL_SCRATCH_PRODUCTS);
+       const healedRes = healLegacyActiveProductExpiry(rawProducts);
+       const dupHealedRes = healLegacyDuplicatePlaceholderProducts(healedRes.products, false);
+@@ -7982,8 +7966,10 @@
+       // 多台收銀機同時結帳：保留結帳前的商品快照作為雲端三方合併的 base，並記錄流水/售票清冊供衝突時回復
+       const preSaleProductsSnapshot: ScratchProduct[] = JSON.parse(JSON.stringify(products));
+       const soldRawBeforeSale = globalThis.localStorage?.getItem(STORAGE_KEYS.SOLD_TICKETS) ?? null;
++      const txsRawBeforeSale = globalThis.localStorage?.getItem(STORAGE_KEYS.INVENTORY_TX) ?? null;
++      const prodsRawBeforeSale = globalThis.localStorage?.getItem(STORAGE_KEYS.PRODUCTS) ?? null;
+       const recordSaleTx = (t: Omit<InventoryTransaction, 'id' | 'timestamp'>) =>
+-        api.recordInventoryTransaction(t, { skipCloudSync: true });
++        api.recordInventoryTransaction(t, { skipCloudSync: true, skipIncrementalIndex: true });
+ 
+       // 斷網恢復冪等同步防重：若 clientTxId 已成交過（且未作廢），直接回傳既有單據，絕不重複扣庫或重寫
+       if (saleData.clientTxId && saleData.clientTxId.trim()) {
+@@ -8658,10 +8644,26 @@
+       try {
+         // 雲端已成交時，提交流程已把最新庫存（含別台變更）對齊到本機，不可再用結帳前讀出的清單蓋回去
+         if (!cloudCommitted) setLocalItem(STORAGE_KEYS.PRODUCTS, products, false);
+-        // 等待雲端期間可能收到別台的銷售單，重新讀取後再加入
+-        const latestSales = getLocalItem<ScratchSale[]>(STORAGE_KEYS.SALES, []);
++        // 等待雲端期間可能收到別台的銷售單，若增量索引字串吻合則直接淺拷貝免重新解析 3 萬筆 JSON
++        const salesRawAtCommit = globalThis.localStorage?.getItem(STORAGE_KEYS.SALES) ?? null;
++        const cachedSalesAtCommit = getCachedSalesSnapshotIfRawMatches(salesRawAtCommit);
++        const latestSales = cachedSalesAtCommit ? [...cachedSalesAtCommit] : getLocalItem<ScratchSale[]>(STORAGE_KEYS.SALES, []);
+         if (!latestSales.some(s => s && s.id === newSale.id)) latestSales.unshift(newSale);
+         setLocalItem(STORAGE_KEYS.SALES, latestSales, false);
++        applyIncrementalSaleToScanIndex({
++          sale: newSale,
++          newSoldRecords,
++          createdTxs,
++          updatedProducts: products,
++          prevSalesRaw: salesRawAtCommit,
++          prevSoldRaw: soldRawBeforeSale,
++          prevTxsRaw: txsRawBeforeSale,
++          prevProdsRaw: prodsRawBeforeSale,
++          salesRaw: globalThis.localStorage?.getItem(STORAGE_KEYS.SALES) ?? null,
++          soldRaw: globalThis.localStorage?.getItem(STORAGE_KEYS.SOLD_TICKETS) ?? null,
++          txsRaw: globalThis.localStorage?.getItem(STORAGE_KEYS.INVENTORY_TX) ?? null,
++          prodsRaw: globalThis.localStorage?.getItem(STORAGE_KEYS.PRODUCTS) ?? null
++        });
+         markHotPathLedgerSynced();
+ 
+         if (!cloudCommitted) {
+@@ -8890,6 +8892,10 @@
+     managerAuth?: ManagerDualAuthCredentials;
+     requireDualAuth?: boolean;
+   }): Promise<{ ok: boolean; requiresManagerAuth?: boolean; errorCode?: string; message: string; sale?: ScratchSale; rollbackTransactions?: InventoryTransaction[] }> => {
++    const prevSalesRaw = globalThis.localStorage?.getItem(STORAGE_KEYS.SALES) ?? null;
++    const prevProdsRaw = globalThis.localStorage?.getItem(STORAGE_KEYS.PRODUCTS) ?? null;
++    const prevSoldRaw = globalThis.localStorage?.getItem(STORAGE_KEYS.SOLD_TICKETS) ?? null;
++    const prevTxsRaw = globalThis.localStorage?.getItem(STORAGE_KEYS.INVENTORY_TX) ?? null;
+     const sales = getLocalItem<ScratchSale[]>(STORAGE_KEYS.SALES, INITIAL_SALES);
+     const products = getLocalItem<ScratchProduct[]>(STORAGE_KEYS.PRODUCTS, INITIAL_SCRATCH_PRODUCTS);
+     const soldTickets = getLocalItem<SoldTicketRecord[]>(STORAGE_KEYS.SOLD_TICKETS, []);
+@@ -8996,33 +9002,49 @@
+         prod.updatedAt = new Date().toISOString();
+         touchedProducts.push(prod);
+ 
+-        const tx = api.recordInventoryTransaction({
+-          type: 'SALE_VOID',
+-          docNo: `VOID-${sale.saleNo}`,
+-          storeId,
+-          storeName: storeLabel,
+-          productId: prod.id,
+-          gameNo: prod.gameNo,
+-          productName: prod.name,
+-          topPrize: prod.topPrize,
+-          denomination: prod.denomination,
+-          barcode: item.barcode || prod.barcode,
+-          qtyChangeBooks: isWholeBook ? +item.qty : 0,
+-          qtyChangeTickets: isWholeBook ? 0 : +item.qty,
+-          balanceBooksAfter: targetStock.books,
+-          balanceTicketsAfter: targetStock.looseTickets,
+-          unitCost: Math.round(item.unitPrice * (1 - prod.commissionRate)),
+-          unitPrice: item.unitPrice,
+-          totalAmount: -item.totalAmount,
+-          operator,
+-          notes: `【紅字作廢回沖】沖銷銷貨單 ${sale.saleNo} (${isWholeBook ? `回補整本 +${item.qty} 本` : `回補散張 +${item.qty} 張`})，原因：${sale.voidReason}${sale.authorizedManager ? ` (覆核主管: ${sale.authorizedManager})` : ''}`
+-        });
++        const tx = api.recordInventoryTransaction(
++          {
++            type: 'SALE_VOID',
++            docNo: `VOID-${sale.saleNo}`,
++            storeId,
++            storeName: storeLabel,
++            productId: prod.id,
++            gameNo: prod.gameNo,
++            productName: prod.name,
++            topPrize: prod.topPrize,
++            denomination: prod.denomination,
++            barcode: item.barcode || prod.barcode,
++            qtyChangeBooks: isWholeBook ? +item.qty : 0,
++            qtyChangeTickets: isWholeBook ? 0 : +item.qty,
++            balanceBooksAfter: targetStock.books,
++            balanceTicketsAfter: targetStock.looseTickets,
++            unitCost: Math.round(item.unitPrice * (1 - prod.commissionRate)),
++            unitPrice: item.unitPrice,
++            totalAmount: -item.totalAmount,
++            operator,
++            notes: `【紅字作廢回沖】沖銷銷貨單 ${sale.saleNo} (${isWholeBook ? `回補整本 +${item.qty} 本` : `回補散張 +${item.qty} 張`})，原因：${sale.voidReason}${sale.authorizedManager ? ` (覆核主管: ${sale.authorizedManager})` : ''}`
++          },
++          { skipIncrementalIndex: true }
++        );
+         voidTxs.push(tx);
+       }
+     }
+ 
+     setLocalItem(STORAGE_KEYS.PRODUCTS, products);
+     setLocalItem(STORAGE_KEYS.SALES, sales);
++    applyIncrementalVoidToScanIndex({
++      voidedSale: sale,
++      voidTxs,
++      updatedProducts: products,
++      prevSalesRaw,
++      prevSoldRaw,
++      prevTxsRaw,
++      prevProdsRaw,
++      salesRaw: globalThis.localStorage?.getItem(STORAGE_KEYS.SALES) ?? null,
++      soldRaw: globalThis.localStorage?.getItem(STORAGE_KEYS.SOLD_TICKETS) ?? null,
++      txsRaw: globalThis.localStorage?.getItem(STORAGE_KEYS.INVENTORY_TX) ?? null,
++      prodsRaw: globalThis.localStorage?.getItem(STORAGE_KEYS.PRODUCTS) ?? null
++    });
+ 
+     executeAtomicCloudMutation({
+       upserts: {
+@@ -10385,8 +10407,9 @@
+ 
+   recordInventoryTransaction: (
+     tx: Omit<InventoryTransaction, 'id' | 'timestamp'>,
+-    options?: { skipCloudSync?: boolean }
++    options?: { skipCloudSync?: boolean; skipIncrementalIndex?: boolean }
+   ): InventoryTransaction => {
++    const prevTxsRaw = globalThis.localStorage?.getItem(STORAGE_KEYS.INVENTORY_TX) ?? null;
+     const list = getLocalItem<InventoryTransaction[]>(STORAGE_KEYS.INVENTORY_TX, INITIAL_INVENTORY_TRANSACTIONS);
+     const newTx: InventoryTransaction = {
+       id: 'tx-' + Date.now() + '-' + Math.random().toString(36).substring(2, 6),
+@@ -10398,6 +10421,13 @@
+     else lastLocalReceipt.delete(receiptKey);
+     list.unshift(newTx);
+     setLocalItem(STORAGE_KEYS.INVENTORY_TX, list, !options?.skipCloudSync);
++    if (!options?.skipIncrementalIndex) {
++      applyIncrementalReturnOrRestockToScanIndex({
++        newTxs: [newTx],
++        prevTxsRaw,
++        txsRaw: globalThis.localStorage?.getItem(STORAGE_KEYS.INVENTORY_TX) ?? null
++      });
++    }
+     if (!options?.skipCloudSync) {
+       upsertCloudDocumentItem('scratch_inventory_tx_v1', newTx, list).catch(() => {});
+     }
+@@ -14149,7 +14179,17 @@
+           const curList: any[] = curRaw ? (() => { try { return JSON.parse(curRaw) || []; } catch { return []; } })() : [];
+           const merged = mergeCollectionsById(curList, incomingItems);
+           const finalMerged = storageKey === STORAGE_KEYS.PRODUCTS ? merged.map(withProductCurrentStock) : merged;
+-          localStorage.setItem(storageKey, JSON.stringify(finalMerged));
++          const serializedMerged = JSON.stringify(finalMerged);
++          localStorage.setItem(storageKey, serializedMerged);
++          if (storageKey === STORAGE_KEYS.SALES) {
++            applyCrossTabDeltaToScanIndex({ upsertedSales: incomingItems, salesRaw: serializedMerged });
++          } else if (storageKey === STORAGE_KEYS.SOLD_TICKETS) {
++            applyCrossTabDeltaToScanIndex({ upsertedSoldTickets: incomingItems, soldRaw: serializedMerged });
++          } else if (storageKey === STORAGE_KEYS.INVENTORY_TX) {
++            applyCrossTabDeltaToScanIndex({ upsertedTxs: incomingItems, txsRaw: serializedMerged });
++          } else if (storageKey === STORAGE_KEYS.PRODUCTS) {
++            applyCrossTabDeltaToScanIndex({ updatedProducts: finalMerged, prodsRaw: serializedMerged });
++          }
+           onDataChanged(shortDocName, finalMerged);
+         };
+ 
+@@ -16277,7 +16317,7 @@
+           unexpectedDiffKeys.push(allowedKey);
+         }
+       }
+-      cachedBarcodeIndexState = null;
++      resetIncrementalScanIndexForTest();
+       if (unexpectedDiffKeys.length > 0) {
+         drRecoveryLockState = {
+           blocked: true,
+@@ -16323,7 +16363,7 @@
+         }
+         restoredModulesCount++;
+       }
+-      cachedBarcodeIndexState = null;
++      resetIncrementalScanIndexForTest();
+       cleanupDrStagingAndProtectionKeys(storage, targetKeyList);
+       if (isIndexedDbAvailable()) {
+         await idbClearDrRestoreJournal().catch(() => {});
+@@ -16340,7 +16380,7 @@
+           }
+         } catch {}
+       }
+-      cachedBarcodeIndexState = null;
++      resetIncrementalScanIndexForTest();
+ 
+       const unrecoveredModules: string[] = [];
+       for (const [allowedKey, prevRaw] of preRestoreRawMap.entries()) {
+@@ -16578,6 +16618,49 @@
+       totalCompanyGrossProfit: settlement.totalCompanyGrossProfit,
+       settlement
+     };
++  },
++
++  // Batch 3: 掃碼索引增量更新、索引未就緒安全阻擋與歷史銷售明細分批移轉 IndexedDB 介面
++  getScanIndexDiagnostics: (): ScanIndexDiagnostics => {
++    return getScanIndexDiagnostics();
++  },
++
++  setScanIndexReadinessForTest: (state: ScanIndexReadiness, reason: string | null = null): void => {
++    setScanIndexReadinessState(state, reason);
++  },
++
++  resetScanIndexForTest: (): void => {
++    resetIncrementalScanIndexForTest();
++  },
++
++  rebuildScanIndexAtomicSwap: async () => {
++    return rebuildSoldStatusIndexAtomicSwap({
++      soldRaw: globalThis.localStorage?.getItem(STORAGE_KEYS.SOLD_TICKETS) ?? null,
++      salesRaw: globalThis.localStorage?.getItem(STORAGE_KEYS.SALES) ?? null,
++      txsRaw: globalThis.localStorage?.getItem(STORAGE_KEYS.INVENTORY_TX) ?? null
++    });
++  },
++
++  applyCrossTabScanDelta: (params: Parameters<typeof applyCrossTabDeltaToScanIndex>[0]) => {
++    return applyCrossTabDeltaToScanIndex(params);
++  },
++
++  migrateHistoricalSalesToIdb: async (options?: Parameters<typeof migrateHistoricalSalesToIndexedDbInBatches>[0]) => {
++    return migrateHistoricalSalesToIndexedDbInBatches({
++      salesStorageKey: STORAGE_KEYS.SALES,
++      ...options
++    });
++  },
++
++  queryHistoricalSalesIdb: async (query: Parameters<typeof queryHistoricalSalesFromIdb>[0]) => {
++    return queryHistoricalSalesFromIdb(query);
++  },
++
++  rollbackHistoricalSalesIdb: async (options?: Parameters<typeof rollbackHistoricalSalesMigration>[0]) => {
++    return rollbackHistoricalSalesMigration({
++      salesStorageKey: STORAGE_KEYS.SALES,
++      ...options
++    });
+   }
+ };
+ 
+diff -ruN a/src/services/historicalSalesIdb.ts b/src/services/historicalSalesIdb.ts
+--- a/src/services/historicalSalesIdb.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/services/historicalSalesIdb.ts	2026-12-21 10:16:06.526469315 +0000
+@@ -0,0 +1,464 @@
++import { ScratchSale, StoreId } from '../types';
++import { toTaipeiDate } from '../utils/taipeiTime';
++
++export const HISTORICAL_SALES_IDB_NAME = 'scratch_wms_historical_sales_db_v1';
++export const HISTORICAL_SALES_IDB_VERSION = 1;
++export const STORE_HISTORICAL_SALES = 'historical_sales';
++export const STORE_TICKET_SERIAL_LOOKUP = 'ticket_serial_lookup';
++export const STORE_MIGRATION_MANIFESTS = 'migration_manifests';
++export const REVERSIBLE_LEGACY_SALES_BACKUP_KEY = 'scratch_wms_sales_legacy_reversible_backup_v1';
++
++export interface IndexedHistoricalSaleRecord extends ScratchSale {
++  businessDate: string;
++  indexedTicketSerials: string[];
++}
++
++export interface TicketSerialSaleLookupEntry {
++  ticketSerial: string;
++  saleId: string;
++  storeId: StoreId;
++  businessDate: string;
++  saleNo: string;
++  status: ScratchSale['status'];
++}
++
++export interface HistoricalSalesMigrationManifest {
++  migrationId: string;
++  version: number;
++  migratedAt: string;
++  batchSize: number;
++  batchCount: number;
++  beforeCount: number;
++  afterCount: number;
++  beforeTotalAmount: number;
++  afterTotalAmount: number;
++  beforeCompletedAmount: number;
++  afterCompletedAmount: number;
++  parityVerified: boolean;
++  reversibleBackupKey: string;
++  reversibleBackupPresent: boolean;
++}
++
++function getIdbFactory(): IDBFactory | undefined {
++  if (typeof globalThis !== 'undefined' && (globalThis as any).indexedDB) {
++    return (globalThis as any).indexedDB as IDBFactory;
++  }
++  return undefined;
++}
++
++export function isHistoricalSalesIdbAvailable(): boolean {
++  return Boolean(getIdbFactory());
++}
++
++function extractSaleTicketSerials(sale: ScratchSale): string[] {
++  const out = new Set<string>();
++  if (Array.isArray(sale.ticketSerials)) {
++    for (const s of sale.ticketSerials) {
++      const clean = String(s || '').trim();
++      if (clean) out.add(clean);
++    }
++  }
++  for (const item of sale.items || []) {
++    if (!item) continue;
++    if (item.ticketSerial) {
++      const clean = String(item.ticketSerial).trim();
++      if (clean) out.add(clean);
++    }
++    if (Array.isArray(item.ticketSerials)) {
++      for (const ts of item.ticketSerials) {
++        const clean = String(ts || '').trim();
++        if (clean) out.add(clean);
++      }
++    }
++  }
++  return Array.from(out);
++}
++
++function computeSalesSummary(sales: ScratchSale[]): {
++  count: number;
++  totalAmount: number;
++  completedAmount: number;
++} {
++  let count = 0;
++  let totalAmount = 0;
++  let completedAmount = 0;
++  for (const s of sales) {
++    if (!s || !s.id) continue;
++    count += 1;
++    const amt = Number.isFinite(Number(s.totalAmount)) ? Math.round(Number(s.totalAmount)) : 0;
++    totalAmount += amt;
++    if (s.status !== 'voided') {
++      completedAmount += amt;
++    }
++  }
++  return { count, totalAmount, completedAmount };
++}
++
++function openHistoricalSalesDb(): Promise<IDBDatabase> {
++  const idb = getIdbFactory();
++  if (!idb) {
++    return Promise.reject(new Error('HISTORICAL_SALES_IDB_UNAVAILABLE'));
++  }
++  return new Promise<IDBDatabase>((resolve, reject) => {
++    const req = idb.open(HISTORICAL_SALES_IDB_NAME, HISTORICAL_SALES_IDB_VERSION);
++    req.onupgradeneeded = () => {
++      const db = req.result;
++      if (!db.objectStoreNames.contains(STORE_HISTORICAL_SALES)) {
++        const saleStore = db.createObjectStore(STORE_HISTORICAL_SALES, { keyPath: 'id' });
++        saleStore.createIndex('by_storeId', 'storeId', { unique: false });
++        saleStore.createIndex('by_businessDate', 'businessDate', { unique: false });
++        saleStore.createIndex('by_store_date', ['storeId', 'businessDate'], { unique: false });
++      }
++      if (!db.objectStoreNames.contains(STORE_TICKET_SERIAL_LOOKUP)) {
++        const lookupStore = db.createObjectStore(STORE_TICKET_SERIAL_LOOKUP, {
++          keyPath: ['ticketSerial', 'saleId']
++        });
++        lookupStore.createIndex('by_ticketSerial', 'ticketSerial', { unique: false });
++      }
++      if (!db.objectStoreNames.contains(STORE_MIGRATION_MANIFESTS)) {
++        db.createObjectStore(STORE_MIGRATION_MANIFESTS, { keyPath: 'migrationId' });
++      }
++    };
++    req.onsuccess = () => resolve(req.result);
++    req.onerror = () => reject(req.error || new Error('HISTORICAL_SALES_IDB_OPEN_FAILED'));
++  });
++}
++
++function runIdbRequest<T>(req: IDBRequest<T>): Promise<T> {
++  return new Promise<T>((resolve, reject) => {
++    req.onsuccess = () => resolve(req.result);
++    req.onerror = () => reject(req.error || new Error('IDB_REQUEST_FAILED'));
++  });
++}
++
++function waitTxComplete(tx: IDBTransaction): Promise<void> {
++  return new Promise<void>((resolve, reject) => {
++    tx.oncomplete = () => resolve();
++    tx.onerror = () => reject(tx.error || new Error('IDB_TX_ERROR'));
++    tx.onabort = () => reject(tx.error || new Error('IDB_TX_ABORTED'));
++  });
++}
++
++/**
++ * 將歷史銷售明細分批移轉/鏡像至 IndexedDB（支援以店別、營業日、票號查詢），
++ * 移轉前後強制核對筆數與總金額，並完整保留可回復舊資料備份。
++ */
++export async function migrateHistoricalSalesToIndexedDbInBatches(options?: {
++  salesStorageKey?: string;
++  batchSize?: number;
++  hotRetentionDays?: number;
++  archiveColdFromLocalStorage?: boolean;
++}): Promise<{
++  ok: boolean;
++  manifest?: HistoricalSalesMigrationManifest;
++  errorCode?: string;
++  message: string;
++}> {
++  const salesKey = options?.salesStorageKey || 'scratch_wms_sales';
++  const batchSize = Math.max(10, Math.min(2000, options?.batchSize ?? 250));
++  const storage = typeof globalThis !== 'undefined' ? globalThis.localStorage : undefined;
++
++  if (!storage) {
++    return {
++      ok: false,
++      errorCode: 'LOCAL_STORAGE_UNAVAILABLE',
++      message: '本機儲存不可用，無法執行歷史銷售明細移轉。'
++    };
++  }
++  if (!isHistoricalSalesIdbAvailable()) {
++    return {
++      ok: false,
++      errorCode: 'INDEXED_DB_UNAVAILABLE',
++      message: '目前執行環境不支援 IndexedDB，已保留既有本機銷售資料不作變更。'
++    };
++  }
++
++  const rawBefore = storage.getItem(salesKey) || '[]';
++  let parsedSales: ScratchSale[];
++  try {
++    const parsed = JSON.parse(rawBefore);
++    parsedSales = Array.isArray(parsed) ? parsed.filter(s => s && typeof s === 'object' && s.id) : [];
++  } catch {
++    return {
++      ok: false,
++      errorCode: 'CORRUPTED_SOURCE_SALES_JSON',
++      message: '原始銷售明細 JSON 解析失敗，已中止移轉並保留原資料。'
++    };
++  }
++
++  const beforeSummary = computeSalesSummary(parsedSales);
++
++  // 先寫入可回復舊資料快照（若尚未存在舊備份則完整保存移轉前原始字串）
++  if (storage.getItem(REVERSIBLE_LEGACY_SALES_BACKUP_KEY) === null) {
++    storage.setItem(REVERSIBLE_LEGACY_SALES_BACKUP_KEY, rawBefore);
++  }
++
++  const db = await openHistoricalSalesDb();
++  try {
++    let batchCount = 0;
++    for (let offset = 0; offset < parsedSales.length; offset += batchSize) {
++      const slice = parsedSales.slice(offset, offset + batchSize);
++      const tx = db.transaction([STORE_HISTORICAL_SALES, STORE_TICKET_SERIAL_LOOKUP], 'readwrite');
++      const saleStore = tx.objectStore(STORE_HISTORICAL_SALES);
++      const lookupStore = tx.objectStore(STORE_TICKET_SERIAL_LOOKUP);
++
++      for (const sale of slice) {
++        const businessDate = toTaipeiDate(sale.saleDate || '') || String(sale.saleDate || '').slice(0, 10) || '1970-01-01';
++        const serials = extractSaleTicketSerials(sale);
++        const record: IndexedHistoricalSaleRecord = {
++          ...sale,
++          businessDate,
++          indexedTicketSerials: serials
++        };
++        saleStore.put(record);
++        for (const ts of serials) {
++          const entry: TicketSerialSaleLookupEntry = {
++            ticketSerial: ts,
++            saleId: sale.id,
++            storeId: sale.storeId,
++            businessDate,
++            saleNo: sale.saleNo,
++            status: sale.status
++          };
++          lookupStore.put(entry);
++        }
++      }
++      await waitTxComplete(tx);
++      batchCount += 1;
++    }
++
++    // 移轉後讀取 IndexedDB 全量核對筆數與金額
++    const verifyTx = db.transaction([STORE_HISTORICAL_SALES, STORE_MIGRATION_MANIFESTS], 'readonly');
++    const allIdbSales = await runIdbRequest<IndexedHistoricalSaleRecord[]>(
++      verifyTx.objectStore(STORE_HISTORICAL_SALES).getAll()
++    );
++    const existingManifests = await runIdbRequest<HistoricalSalesMigrationManifest[]>(
++      verifyTx.objectStore(STORE_MIGRATION_MANIFESTS).getAll()
++    );
++    await waitTxComplete(verifyTx);
++
++    const migratedIdSet = new Set(parsedSales.map(s => s.id));
++    const matchedMigrated = (Array.isArray(allIdbSales) ? allIdbSales : []).filter(s => migratedIdSet.has(s.id));
++    const afterSummary = computeSalesSummary(matchedMigrated);
++
++    const parityVerified =
++      afterSummary.count === beforeSummary.count &&
++      afterSummary.totalAmount === beforeSummary.totalAmount &&
++      afterSummary.completedAmount === beforeSummary.completedAmount;
++
++    if (!parityVerified) {
++      return {
++        ok: false,
++        errorCode: 'MIGRATION_PARITY_MISMATCH',
++        message: `歷史銷售移轉前後筆數或金額不一致（前：${beforeSummary.count} 筆 / $${beforeSummary.totalAmount}；後：${afterSummary.count} 筆 / $${afterSummary.totalAmount}），已中止切換並保留原始本機資料。`
++      };
++    }
++
++    if (options?.archiveColdFromLocalStorage && typeof options.hotRetentionDays === 'number' && options.hotRetentionDays > 0) {
++      const cutoffMs = Date.now() - options.hotRetentionDays * 86_400_000;
++      const hotSales = parsedSales.filter(s => {
++        const ms = Date.parse(s.saleDate || '');
++        return !Number.isFinite(ms) || ms >= cutoffMs;
++      });
++      storage.setItem(salesKey, JSON.stringify(hotSales));
++    }
++
++    const version = (Array.isArray(existingManifests) ? existingManifests.length : 0) + 1;
++    const manifest: HistoricalSalesMigrationManifest = {
++      migrationId: `hist-sales-mig-v${version}-${Date.now()}`,
++      version,
++      migratedAt: new Date().toISOString(),
++      batchSize,
++      batchCount,
++      beforeCount: beforeSummary.count,
++      afterCount: afterSummary.count,
++      beforeTotalAmount: beforeSummary.totalAmount,
++      afterTotalAmount: afterSummary.totalAmount,
++      beforeCompletedAmount: beforeSummary.completedAmount,
++      afterCompletedAmount: afterSummary.completedAmount,
++      parityVerified: true,
++      reversibleBackupKey: REVERSIBLE_LEGACY_SALES_BACKUP_KEY,
++      reversibleBackupPresent: storage.getItem(REVERSIBLE_LEGACY_SALES_BACKUP_KEY) !== null
++    };
++
++    const manifestTx = db.transaction([STORE_MIGRATION_MANIFESTS], 'readwrite');
++    manifestTx.objectStore(STORE_MIGRATION_MANIFESTS).put(manifest);
++    await waitTxComplete(manifestTx);
++
++    return {
++      ok: true,
++      manifest,
++      message: `已完成 ${afterSummary.count} 筆歷史銷售明細分批移轉至 IndexedDB（共 ${batchCount} 批，總金額 NT$ ${afterSummary.totalAmount.toLocaleString()} 核對零差額，舊資料可隨時回復）。`
++    };
++  } finally {
++    db.close();
++  }
++}
++
++/**
++ * 從 IndexedDB 依「店別、營業日、票號」查詢歷史銷售明細
++ */
++export async function queryHistoricalSalesFromIdb(query: {
++  storeId?: StoreId;
++  businessDate?: string;
++  ticketSerial?: string;
++  includeVoided?: boolean;
++  limit?: number;
++  offset?: number;
++}): Promise<{
++  ok: boolean;
++  items: IndexedHistoricalSaleRecord[];
++  totalCount: number;
++  totalAmount: number;
++}> {
++  if (!isHistoricalSalesIdbAvailable()) {
++    return { ok: false, items: [], totalCount: 0, totalAmount: 0 };
++  }
++  const db = await openHistoricalSalesDb();
++  try {
++    const tx = db.transaction([STORE_HISTORICAL_SALES, STORE_TICKET_SERIAL_LOOKUP], 'readonly');
++    const saleStore = tx.objectStore(STORE_HISTORICAL_SALES);
++    const lookupStore = tx.objectStore(STORE_TICKET_SERIAL_LOOKUP);
++
++    let candidates: IndexedHistoricalSaleRecord[] = [];
++    const cleanSerial = String(query.ticketSerial || '').trim();
++
++    if (cleanSerial) {
++      let lookupHits: TicketSerialSaleLookupEntry[] = [];
++      if (lookupStore.indexNames.contains('by_ticketSerial')) {
++        const idx = lookupStore.index('by_ticketSerial');
++        if (typeof (idx as any).getAll === 'function') {
++          lookupHits = await runIdbRequest<TicketSerialSaleLookupEntry[]>((idx as any).getAll(cleanSerial));
++        }
++      }
++      if (!Array.isArray(lookupHits) || lookupHits.length === 0) {
++        const allLookups = await runIdbRequest<TicketSerialSaleLookupEntry[]>(lookupStore.getAll());
++        lookupHits = (Array.isArray(allLookups) ? allLookups : []).filter(e => e.ticketSerial === cleanSerial);
++      }
++      const uniqueIds = Array.from(new Set(lookupHits.map(h => h.saleId)));
++      const fetched = await Promise.all(
++        uniqueIds.map(id => runIdbRequest<IndexedHistoricalSaleRecord | undefined>(saleStore.get(id)))
++      );
++      candidates = fetched.filter((x): x is IndexedHistoricalSaleRecord => Boolean(x));
++    } else if (query.storeId && query.businessDate && saleStore.indexNames.contains('by_store_date')) {
++      const idx = saleStore.index('by_store_date');
++      if (typeof (idx as any).getAll === 'function') {
++        candidates = await runIdbRequest<IndexedHistoricalSaleRecord[]>(
++          (idx as any).getAll([query.storeId, query.businessDate])
++        );
++      } else {
++        const all = await runIdbRequest<IndexedHistoricalSaleRecord[]>(saleStore.getAll());
++        candidates = (Array.isArray(all) ? all : []).filter(
++          s => s.storeId === query.storeId && s.businessDate === query.businessDate
++        );
++      }
++    } else if (query.storeId && saleStore.indexNames.contains('by_storeId')) {
++      const idx = saleStore.index('by_storeId');
++      if (typeof (idx as any).getAll === 'function') {
++        candidates = await runIdbRequest<IndexedHistoricalSaleRecord[]>((idx as any).getAll(query.storeId));
++      } else {
++        const all = await runIdbRequest<IndexedHistoricalSaleRecord[]>(saleStore.getAll());
++        candidates = (Array.isArray(all) ? all : []).filter(s => s.storeId === query.storeId);
++      }
++    } else if (query.businessDate && saleStore.indexNames.contains('by_businessDate')) {
++      const idx = saleStore.index('by_businessDate');
++      if (typeof (idx as any).getAll === 'function') {
++        candidates = await runIdbRequest<IndexedHistoricalSaleRecord[]>((idx as any).getAll(query.businessDate));
++      } else {
++        const all = await runIdbRequest<IndexedHistoricalSaleRecord[]>(saleStore.getAll());
++        candidates = (Array.isArray(all) ? all : []).filter(s => s.businessDate === query.businessDate);
++      }
++    } else {
++      candidates = await runIdbRequest<IndexedHistoricalSaleRecord[]>(saleStore.getAll());
++    }
++
++    await waitTxComplete(tx);
++
++    let filtered = Array.isArray(candidates) ? candidates : [];
++    if (query.storeId) {
++      filtered = filtered.filter(s => s.storeId === query.storeId);
++    }
++    if (query.businessDate) {
++      filtered = filtered.filter(s => s.businessDate === query.businessDate);
++    }
++    if (query.includeVoided === false) {
++      filtered = filtered.filter(s => s.status !== 'voided');
++    }
++
++    filtered.sort((a, b) => String(b.saleDate || '').localeCompare(String(a.saleDate || '')));
++    const totalAmount = filtered.reduce(
++      (sum, s) => sum + (Number.isFinite(Number(s.totalAmount)) ? Math.round(Number(s.totalAmount)) : 0),
++      0
++    );
++    const offset = Math.max(0, query.offset ?? 0);
++    const limit = query.limit && query.limit > 0 ? query.limit : filtered.length;
++    return {
++      ok: true,
++      items: filtered.slice(offset, offset + limit),
++      totalCount: filtered.length,
++      totalAmount
++    };
++  } finally {
++    db.close();
++  }
++}
++
++/**
++ * 回復可逆舊版銷售資料備份，並核對回復後筆數與金額零流失
++ */
++export async function rollbackHistoricalSalesMigration(options?: {
++  salesStorageKey?: string;
++  removeBackupAfterRestore?: boolean;
++}): Promise<{
++  ok: boolean;
++  restoredCount: number;
++  restoredTotalAmount: number;
++  errorCode?: string;
++  message: string;
++}> {
++  const salesKey = options?.salesStorageKey || 'scratch_wms_sales';
++  const storage = typeof globalThis !== 'undefined' ? globalThis.localStorage : undefined;
++  if (!storage) {
++    return {
++      ok: false,
++      restoredCount: 0,
++      restoredTotalAmount: 0,
++      errorCode: 'LOCAL_STORAGE_UNAVAILABLE',
++      message: '本機儲存不可用，無法執行回復。'
++    };
++  }
++  const backupRaw = storage.getItem(REVERSIBLE_LEGACY_SALES_BACKUP_KEY);
++  if (backupRaw === null) {
++    return {
++      ok: false,
++      restoredCount: 0,
++      restoredTotalAmount: 0,
++      errorCode: 'NO_REVERSIBLE_BACKUP_FOUND',
++      message: '查無可回復之舊版銷售明細備份。'
++    };
++  }
++  let parsed: ScratchSale[];
++  try {
++    const arr = JSON.parse(backupRaw);
++    parsed = Array.isArray(arr) ? arr : [];
++  } catch {
++    return {
++      ok: false,
++      restoredCount: 0,
++      restoredTotalAmount: 0,
++      errorCode: 'CORRUPTED_REVERSIBLE_BACKUP',
++      message: '舊版銷售明細備份格式損毀，已中止回復。'
++    };
++  }
++  storage.setItem(salesKey, backupRaw);
++  if (options?.removeBackupAfterRestore) {
++    storage.removeItem(REVERSIBLE_LEGACY_SALES_BACKUP_KEY);
++  }
++  const summary = computeSalesSummary(parsed);
++  return {
++    ok: true,
++    restoredCount: summary.count,
++    restoredTotalAmount: summary.totalAmount,
++    message: `已成功自可回復備份還原 ${summary.count} 筆歷史銷售明細（總金額 NT$ ${summary.totalAmount.toLocaleString()}）。`
++  };
++}
+diff -ruN a/src/services/incrementalScanIndex.ts b/src/services/incrementalScanIndex.ts
+--- a/src/services/incrementalScanIndex.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/services/incrementalScanIndex.ts	2026-12-21 10:16:06.526568874 +0000
+@@ -0,0 +1,894 @@
++import {
++  InventoryTransaction,
++  PurchaseOrder,
++  ScratchProduct,
++  ScratchSale,
++  SoldTicketRecord,
++  StoreTransfer
++} from '../types';
++import { buildProductBarcodeCache, type ProductBarcodeIndex } from '../utils/barcodeIndex';
++
++export type ScanIndexReadiness = 'ready' | 'rebuilding' | 'uninitialized' | 'corrupted';
++
++export interface SoldStatusIndexSnapshot {
++  version: number;
++  soldRaw: string | null;
++  salesRaw: string | null;
++  txsRaw: string | null;
++  soldTickets: SoldTicketRecord[];
++  sales: ScratchSale[];
++  salesById: Map<string, ScratchSale>;
++  inventoryTxList: InventoryTransaction[];
++  soldBySerial: Map<string, SoldTicketRecord[]>;
++  soldByRawBarcode: Map<string, SoldTicketRecord[]>;
++  soldByBookSerial: Map<string, SoldTicketRecord[]>;
++  activeSaleByTicket: Map<string, ScratchSale>;
++  ticketSaleHistory: Map<string, ScratchSale[]>;
++  activeSaleByWholeBook: Map<string, { sale: ScratchSale; itemBarcode?: string }>;
++  wholeBookSaleHistory: Map<string, Array<{ sale: ScratchSale; itemBarcode?: string }>>;
++}
++
++export interface BarcodeProductIndexSnapshot {
++  version: number;
++  prodsRaw: string | null;
++  posRaw: string | null;
++  trsRaw: string | null;
++  products: ScratchProduct[];
++  purchaseOrders: PurchaseOrder[];
++  transfers: StoreTransfer[];
++  index: ProductBarcodeIndex;
++}
++
++export interface ScanIndexDiagnostics {
++  readiness: ScanIndexReadiness;
++  notReadyReason: string | null;
++  soldIndexVersion: number;
++  productIndexVersion: number;
++  fullSoldRebuildCount: number;
++  incrementalSoldUpdateCount: number;
++  fullProductRebuildCount: number;
++  incrementalProductUpdateCount: number;
++  indexedTicketCount: number;
++  indexedWholeBookCount: number;
++  cachedSalesCount: number;
++}
++
++let activeSoldSnapshot: SoldStatusIndexSnapshot | null = null;
++let activeProductSnapshot: BarcodeProductIndexSnapshot | null = null;
++let readinessState: ScanIndexReadiness = 'ready';
++let forcedNotReadyReason: string | null = null;
++
++let soldVersionSeq = 0;
++let productVersionSeq = 0;
++let fullSoldRebuildCount = 0;
++let incrementalSoldUpdateCount = 0;
++let fullProductRebuildCount = 0;
++let incrementalProductUpdateCount = 0;
++
++function pushMapArray<K, V>(map: Map<K, V[]>, key: K | undefined, val: V): void {
++  if (!key) return;
++  const existing = map.get(key);
++  if (existing) {
++    existing.push(val);
++  } else {
++    map.set(key, [val]);
++  }
++}
++
++function unshiftMapArray<K, V>(map: Map<K, V[]>, key: K | undefined, val: V): void {
++  if (!key) return;
++  const existing = map.get(key);
++  if (existing) {
++    existing.unshift(val);
++  } else {
++    map.set(key, [val]);
++  }
++}
++
++function extractTicketSerialsFromSale(sale: ScratchSale): string[] {
++  const serials: string[] = [];
++  const seen = new Set<string>();
++  const add = (raw?: string) => {
++    if (!raw) return;
++    if (!seen.has(raw)) {
++      seen.add(raw);
++      serials.push(raw);
++    }
++  };
++  if (Array.isArray(sale.ticketSerials)) {
++    for (const ts of sale.ticketSerials) add(ts);
++  }
++  for (const sItem of sale.items || []) {
++    if (!sItem) continue;
++    add(sItem.ticketSerial);
++    if (Array.isArray(sItem.ticketSerials)) {
++      for (const ts of sItem.ticketSerials) add(ts);
++    }
++  }
++  return serials;
++}
++
++function extractWholeBooksFromSale(sale: ScratchSale): Array<{ bookSerial: string; itemBarcode?: string }> {
++  const out: Array<{ bookSerial: string; itemBarcode?: string }> = [];
++  const seen = new Set<string>();
++  for (const sItem of sale.items || []) {
++    if (!sItem) continue;
++    if (sItem.saleType === 'whole_book' && sItem.bookSerial && !seen.has(sItem.bookSerial)) {
++      seen.add(sItem.bookSerial);
++      out.push({ bookSerial: sItem.bookSerial, itemBarcode: sItem.barcode });
++    }
++  }
++  return out;
++}
++
++export function buildSoldStatusSnapshotFromArrays(params: {
++  soldRaw: string | null;
++  salesRaw: string | null;
++  txsRaw: string | null;
++  soldTickets: SoldTicketRecord[];
++  sales: ScratchSale[];
++  inventoryTxList: InventoryTransaction[];
++  version?: number;
++}): SoldStatusIndexSnapshot {
++  const soldBySerial = new Map<string, SoldTicketRecord[]>();
++  const soldByRawBarcode = new Map<string, SoldTicketRecord[]>();
++  const soldByBookSerial = new Map<string, SoldTicketRecord[]>();
++
++  for (const st of params.soldTickets) {
++    if (!st || (st.status !== 'SOLD' && st.status !== 'DAMAGED_LOCKED')) continue;
++    pushMapArray(soldBySerial, st.serial, st);
++    pushMapArray(soldByRawBarcode, st.rawBarcode, st);
++    pushMapArray(soldByBookSerial, st.bookSerial, st);
++  }
++
++  const salesById = new Map<string, ScratchSale>();
++  const activeSaleByTicket = new Map<string, ScratchSale>();
++  const ticketSaleHistory = new Map<string, ScratchSale[]>();
++  const activeSaleByWholeBook = new Map<string, { sale: ScratchSale; itemBarcode?: string }>();
++  const wholeBookSaleHistory = new Map<string, Array<{ sale: ScratchSale; itemBarcode?: string }>>();
++
++  for (const sale of params.sales) {
++    if (!sale || !sale.id) continue;
++    salesById.set(sale.id, sale);
++    if (sale.status === 'voided') continue;
++
++    for (const ts of extractTicketSerialsFromSale(sale)) {
++      if (!activeSaleByTicket.has(ts)) {
++        activeSaleByTicket.set(ts, sale);
++      }
++      pushMapArray(ticketSaleHistory, ts, sale);
++    }
++
++    for (const wb of extractWholeBooksFromSale(sale)) {
++      const entry = { sale, itemBarcode: wb.itemBarcode };
++      if (!activeSaleByWholeBook.has(wb.bookSerial)) {
++        activeSaleByWholeBook.set(wb.bookSerial, entry);
++      }
++      pushMapArray(wholeBookSaleHistory, wb.bookSerial, entry);
++    }
++  }
++
++  soldVersionSeq = params.version ?? soldVersionSeq + 1;
++  return {
++    version: soldVersionSeq,
++    soldRaw: params.soldRaw,
++    salesRaw: params.salesRaw,
++    txsRaw: params.txsRaw,
++    soldTickets: params.soldTickets,
++    sales: params.sales,
++    salesById,
++    inventoryTxList: params.inventoryTxList,
++    soldBySerial,
++    soldByRawBarcode,
++    soldByBookSerial,
++    activeSaleByTicket,
++    ticketSaleHistory,
++    activeSaleByWholeBook,
++    wholeBookSaleHistory
++  };
++}
++
++export function getOrBuildSoldStatusSnapshot(params: {
++  soldRaw: string | null;
++  salesRaw: string | null;
++  txsRaw: string | null;
++  loadArrays: () => {
++    soldTickets: SoldTicketRecord[];
++    sales: ScratchSale[];
++    inventoryTxList: InventoryTransaction[];
++  };
++}): SoldStatusIndexSnapshot {
++  if (
++    activeSoldSnapshot &&
++    activeSoldSnapshot.soldRaw === params.soldRaw &&
++    activeSoldSnapshot.salesRaw === params.salesRaw &&
++    activeSoldSnapshot.txsRaw === params.txsRaw
++  ) {
++    return activeSoldSnapshot;
++  }
++
++  try {
++    for (const rawCandidate of [params.soldRaw, params.salesRaw, params.txsRaw]) {
++      if (typeof rawCandidate === 'string' && rawCandidate.trim().length > 0) {
++        JSON.parse(rawCandidate);
++      }
++    }
++    const { soldTickets, sales, inventoryTxList } = params.loadArrays();
++    fullSoldRebuildCount += 1;
++    activeSoldSnapshot = buildSoldStatusSnapshotFromArrays({
++      soldRaw: params.soldRaw,
++      salesRaw: params.salesRaw,
++      txsRaw: params.txsRaw,
++      soldTickets,
++      sales,
++      inventoryTxList
++    });
++    if (forcedNotReadyReason === null) {
++      readinessState = 'ready';
++    }
++    return activeSoldSnapshot;
++  } catch (err: any) {
++    readinessState = 'corrupted';
++    forcedNotReadyReason = err instanceof Error ? err.message : 'SOLD_INDEX_REBUILD_FAILED';
++    throw err;
++  }
++}
++
++export function getOrBuildProductBarcodeSnapshot(params: {
++  prodsRaw: string | null;
++  posRaw: string | null;
++  trsRaw: string | null;
++  loadArrays: () => {
++    products: ScratchProduct[];
++    purchaseOrders: PurchaseOrder[];
++    transfers: StoreTransfer[];
++    finalProdsRaw: string | null;
++  };
++}): BarcodeProductIndexSnapshot {
++  if (
++    activeProductSnapshot &&
++    activeProductSnapshot.prodsRaw === params.prodsRaw &&
++    activeProductSnapshot.posRaw === params.posRaw &&
++    activeProductSnapshot.trsRaw === params.trsRaw
++  ) {
++    return activeProductSnapshot;
++  }
++
++  // 若僅 PRODUCTS 變動而進貨單/調撥單字串完全未變，直接複用已解析的 purchaseOrders / transfers 免重複 JSON.parse
++  if (
++    activeProductSnapshot &&
++    activeProductSnapshot.posRaw === params.posRaw &&
++    activeProductSnapshot.trsRaw === params.trsRaw &&
++    typeof params.prodsRaw === 'string'
++  ) {
++    try {
++      const parsedProds = JSON.parse(params.prodsRaw);
++      if (Array.isArray(parsedProds)) {
++        productVersionSeq += 1;
++        incrementalProductUpdateCount += 1;
++        activeProductSnapshot = {
++          version: productVersionSeq,
++          prodsRaw: params.prodsRaw,
++          posRaw: params.posRaw,
++          trsRaw: params.trsRaw,
++          products: parsedProds,
++          purchaseOrders: activeProductSnapshot.purchaseOrders,
++          transfers: activeProductSnapshot.transfers,
++          index: buildProductBarcodeCache(
++            parsedProds,
++            activeProductSnapshot.purchaseOrders,
++            activeProductSnapshot.transfers
++          )
++        };
++        return activeProductSnapshot;
++      }
++    } catch {}
++  }
++
++  const loaded = params.loadArrays();
++  fullProductRebuildCount += 1;
++  productVersionSeq += 1;
++  activeProductSnapshot = {
++    version: productVersionSeq,
++    prodsRaw: loaded.finalProdsRaw,
++    posRaw: params.posRaw,
++    trsRaw: params.trsRaw,
++    products: loaded.products,
++    purchaseOrders: loaded.purchaseOrders,
++    transfers: loaded.transfers,
++    index: buildProductBarcodeCache(loaded.products, loaded.purchaseOrders, loaded.transfers)
++  };
++  return activeProductSnapshot;
++}
++
++/**
++ * 銷售成交後按版本 O(k) 增量更新票號與本號索引（免重新解析 1萬~3萬筆 SALES JSON）
++ */
++export function applyIncrementalSaleToScanIndex(params: {
++  sale: ScratchSale;
++  newSoldRecords: SoldTicketRecord[];
++  createdTxs: InventoryTransaction[];
++  updatedProducts?: ScratchProduct[];
++  prevSalesRaw?: string | null;
++  prevSoldRaw?: string | null;
++  prevTxsRaw?: string | null;
++  prevProdsRaw?: string | null;
++  salesRaw: string | null;
++  soldRaw: string | null;
++  txsRaw: string | null;
++  prodsRaw?: string | null;
++}): { applied: boolean; version: number } {
++  if (params.updatedProducts && activeProductSnapshot && params.prodsRaw !== undefined) {
++    if (params.prevProdsRaw !== undefined && activeProductSnapshot.prodsRaw !== params.prevProdsRaw) {
++      activeProductSnapshot = null;
++    } else {
++      productVersionSeq += 1;
++      incrementalProductUpdateCount += 1;
++      activeProductSnapshot = {
++        ...activeProductSnapshot,
++        version: productVersionSeq,
++        prodsRaw: params.prodsRaw,
++        products: params.updatedProducts,
++        index: buildProductBarcodeCache(
++          params.updatedProducts,
++          activeProductSnapshot.purchaseOrders,
++          activeProductSnapshot.transfers
++        )
++      };
++    }
++  }
++
++  if (
++    !activeSoldSnapshot ||
++    activeSoldSnapshot.salesRaw === null ||
++    (params.prevSalesRaw !== undefined && activeSoldSnapshot.salesRaw !== params.prevSalesRaw) ||
++    (params.prevSoldRaw !== undefined && activeSoldSnapshot.soldRaw !== params.prevSoldRaw) ||
++    (params.prevTxsRaw !== undefined && activeSoldSnapshot.txsRaw !== params.prevTxsRaw)
++  ) {
++    activeSoldSnapshot = null;
++    return { applied: false, version: soldVersionSeq };
++  }
++
++  const snap = activeSoldSnapshot;
++  const sale = params.sale;
++
++  if (!snap.salesById.has(sale.id)) {
++    snap.sales.unshift(sale);
++  } else {
++    const idx = snap.sales.findIndex(s => s && s.id === sale.id);
++    if (idx >= 0) snap.sales[idx] = sale;
++  }
++  snap.salesById.set(sale.id, sale);
++
++  if (sale.status !== 'voided') {
++    for (const ts of extractTicketSerialsFromSale(sale)) {
++      snap.activeSaleByTicket.set(ts, sale);
++      unshiftMapArray(snap.ticketSaleHistory, ts, sale);
++    }
++    for (const wb of extractWholeBooksFromSale(sale)) {
++      const wbEntry = { sale, itemBarcode: wb.itemBarcode };
++      snap.activeSaleByWholeBook.set(wb.bookSerial, wbEntry);
++      unshiftMapArray(snap.wholeBookSaleHistory, wb.bookSerial, wbEntry);
++    }
++  }
++
++  if (params.newSoldRecords.length > 0) {
++    const existingKeys = new Set(snap.soldTickets.map(st => `${st.saleId || st.saleNo}::${st.serial}`));
++    for (let i = params.newSoldRecords.length - 1; i >= 0; i--) {
++      const rec = params.newSoldRecords[i];
++      const k = `${rec.saleId || rec.saleNo}::${rec.serial}`;
++      if (!existingKeys.has(k)) {
++        snap.soldTickets.unshift(rec);
++        existingKeys.add(k);
++      }
++      if (rec.status === 'SOLD' || rec.status === 'DAMAGED_LOCKED') {
++        unshiftMapArray(snap.soldBySerial, rec.serial, rec);
++        unshiftMapArray(snap.soldByRawBarcode, rec.rawBarcode, rec);
++        unshiftMapArray(snap.soldByBookSerial, rec.bookSerial, rec);
++      }
++    }
++  }
++
++  if (params.createdTxs.length > 0) {
++    const existingTxIds = new Set(snap.inventoryTxList.map(t => t.id));
++    for (let i = params.createdTxs.length - 1; i >= 0; i--) {
++      const tx = params.createdTxs[i];
++      if (tx && tx.id && !existingTxIds.has(tx.id)) {
++        snap.inventoryTxList.unshift(tx);
++        existingTxIds.add(tx.id);
++      }
++    }
++  }
++
++  soldVersionSeq += 1;
++  incrementalSoldUpdateCount += 1;
++  snap.version = soldVersionSeq;
++  snap.salesRaw = params.salesRaw;
++  snap.soldRaw = params.soldRaw;
++  snap.txsRaw = params.txsRaw;
++
++  return { applied: true, version: soldVersionSeq };
++}
++
++/**
++ * 銷售沖正/作廢後按版本 O(k) 增量解除票號與本號鎖定
++ */
++export function applyIncrementalVoidToScanIndex(params: {
++  voidedSale: ScratchSale;
++  voidTxs: InventoryTransaction[];
++  updatedProducts?: ScratchProduct[];
++  prevSalesRaw?: string | null;
++  prevSoldRaw?: string | null;
++  prevTxsRaw?: string | null;
++  prevProdsRaw?: string | null;
++  salesRaw: string | null;
++  soldRaw: string | null;
++  txsRaw: string | null;
++  prodsRaw?: string | null;
++}): { applied: boolean; version: number } {
++  if (params.updatedProducts && activeProductSnapshot && params.prodsRaw !== undefined) {
++    if (params.prevProdsRaw !== undefined && activeProductSnapshot.prodsRaw !== params.prevProdsRaw) {
++      activeProductSnapshot = null;
++    } else {
++      productVersionSeq += 1;
++      incrementalProductUpdateCount += 1;
++      activeProductSnapshot = {
++        ...activeProductSnapshot,
++        version: productVersionSeq,
++        prodsRaw: params.prodsRaw,
++        products: params.updatedProducts,
++        index: buildProductBarcodeCache(
++          params.updatedProducts,
++          activeProductSnapshot.purchaseOrders,
++          activeProductSnapshot.transfers
++        )
++      };
++    }
++  }
++
++  if (
++    !activeSoldSnapshot ||
++    activeSoldSnapshot.salesRaw === null ||
++    (params.prevSalesRaw !== undefined && activeSoldSnapshot.salesRaw !== params.prevSalesRaw) ||
++    (params.prevSoldRaw !== undefined && activeSoldSnapshot.soldRaw !== params.prevSoldRaw) ||
++    (params.prevTxsRaw !== undefined && activeSoldSnapshot.txsRaw !== params.prevTxsRaw)
++  ) {
++    activeSoldSnapshot = null;
++    return { applied: false, version: soldVersionSeq };
++  }
++
++  const snap = activeSoldSnapshot;
++  const target = params.voidedSale;
++  const existing = snap.salesById.get(target.id);
++  if (existing) {
++    Object.assign(existing, target, { status: 'voided' as const });
++  } else {
++    snap.sales.unshift({ ...target, status: 'voided' });
++    snap.salesById.set(target.id, snap.sales[0]);
++  }
++
++  const affectedSerials = new Set<string>(extractTicketSerialsFromSale(target));
++  const affectedRawCodes = new Set<string>();
++  const affectedBooks = new Set<string>(extractWholeBooksFromSale(target).map(w => w.bookSerial));
++
++  for (const st of snap.soldTickets) {
++    const isTarget = st.saleId ? st.saleId === target.id : st.saleNo === target.saleNo;
++    if (isTarget && st.status === 'SOLD') {
++      st.status = 'VOIDED';
++      if (st.serial) affectedSerials.add(st.serial);
++      if (st.rawBarcode) affectedRawCodes.add(st.rawBarcode);
++      if (st.bookSerial) affectedBooks.add(st.bookSerial);
++    }
++  }
++
++  for (const serial of affectedSerials) {
++    const arr = snap.soldBySerial.get(serial);
++    if (arr) {
++      const next = arr.filter(st => st.status === 'SOLD' || st.status === 'DAMAGED_LOCKED');
++      if (next.length > 0) snap.soldBySerial.set(serial, next);
++      else snap.soldBySerial.delete(serial);
++    }
++    const hist = (snap.ticketSaleHistory.get(serial) || []).filter(
++      s => s.id !== target.id && s.saleNo !== target.saleNo && s.status !== 'voided'
++    );
++    if (hist.length > 0) {
++      snap.ticketSaleHistory.set(serial, hist);
++      snap.activeSaleByTicket.set(serial, hist[0]);
++    } else {
++      snap.ticketSaleHistory.delete(serial);
++      if (snap.activeSaleByTicket.get(serial)?.id === target.id || snap.activeSaleByTicket.get(serial)?.saleNo === target.saleNo) {
++        snap.activeSaleByTicket.delete(serial);
++      }
++    }
++  }
++
++  for (const raw of affectedRawCodes) {
++    const arr = snap.soldByRawBarcode.get(raw);
++    if (arr) {
++      const next = arr.filter(st => st.status === 'SOLD' || st.status === 'DAMAGED_LOCKED');
++      if (next.length > 0) snap.soldByRawBarcode.set(raw, next);
++      else snap.soldByRawBarcode.delete(raw);
++    }
++  }
++
++  for (const book of affectedBooks) {
++    const arr = snap.soldByBookSerial.get(book);
++    if (arr) {
++      const next = arr.filter(st => st.status === 'SOLD' || st.status === 'DAMAGED_LOCKED');
++      if (next.length > 0) snap.soldByBookSerial.set(book, next);
++      else snap.soldByBookSerial.delete(book);
++    }
++    const wbHist = (snap.wholeBookSaleHistory.get(book) || []).filter(
++      e => e.sale.id !== target.id && e.sale.saleNo !== target.saleNo && e.sale.status !== 'voided'
++    );
++    if (wbHist.length > 0) {
++      snap.wholeBookSaleHistory.set(book, wbHist);
++      snap.activeSaleByWholeBook.set(book, wbHist[0]);
++    } else {
++      snap.wholeBookSaleHistory.delete(book);
++      const curWb = snap.activeSaleByWholeBook.get(book);
++      if (curWb && (curWb.sale.id === target.id || curWb.sale.saleNo === target.saleNo)) {
++        snap.activeSaleByWholeBook.delete(book);
++      }
++    }
++  }
++
++  if (params.voidTxs.length > 0) {
++    const existingTxIds = new Set(snap.inventoryTxList.map(t => t.id));
++    for (let i = params.voidTxs.length - 1; i >= 0; i--) {
++      const tx = params.voidTxs[i];
++      if (tx && tx.id && !existingTxIds.has(tx.id)) {
++        snap.inventoryTxList.unshift(tx);
++        existingTxIds.add(tx.id);
++      }
++    }
++  }
++
++  soldVersionSeq += 1;
++  incrementalSoldUpdateCount += 1;
++  snap.version = soldVersionSeq;
++  snap.salesRaw = params.salesRaw;
++  snap.soldRaw = params.soldRaw;
++  snap.txsRaw = params.txsRaw;
++
++  return { applied: true, version: soldVersionSeq };
++}
++
++/**
++ * 退貨 / 再進貨解鎖 / 異動流水新增時按版本 O(k) 增量修改索引
++ */
++export function applyIncrementalReturnOrRestockToScanIndex(params: {
++  ticketSerials?: string[];
++  bookSerials?: string[];
++  docNo?: string;
++  restockedAt?: string;
++  newTxs?: InventoryTransaction[];
++  updatedProducts?: ScratchProduct[];
++  prevSoldRaw?: string | null;
++  prevTxsRaw?: string | null;
++  prevProdsRaw?: string | null;
++  soldRaw?: string | null;
++  txsRaw?: string | null;
++  prodsRaw?: string | null;
++}): { applied: boolean; version: number } {
++  if (params.updatedProducts && activeProductSnapshot && params.prodsRaw !== undefined) {
++    if (params.prevProdsRaw !== undefined && activeProductSnapshot.prodsRaw !== params.prevProdsRaw) {
++      activeProductSnapshot = null;
++    } else {
++      productVersionSeq += 1;
++      incrementalProductUpdateCount += 1;
++      activeProductSnapshot = {
++        ...activeProductSnapshot,
++        version: productVersionSeq,
++        prodsRaw: params.prodsRaw,
++        products: params.updatedProducts,
++        index: buildProductBarcodeCache(
++          params.updatedProducts,
++          activeProductSnapshot.purchaseOrders,
++          activeProductSnapshot.transfers
++        )
++      };
++    }
++  }
++
++  if (
++    !activeSoldSnapshot ||
++    (params.soldRaw !== undefined && activeSoldSnapshot.soldRaw === null) ||
++    (params.txsRaw !== undefined && activeSoldSnapshot.txsRaw === null) ||
++    (params.prevSoldRaw !== undefined && activeSoldSnapshot.soldRaw !== params.prevSoldRaw) ||
++    (params.prevTxsRaw !== undefined && activeSoldSnapshot.txsRaw !== params.prevTxsRaw)
++  ) {
++    activeSoldSnapshot = null;
++    return { applied: false, version: soldVersionSeq };
++  }
++
++  const snap = activeSoldSnapshot;
++  const serialSet = new Set((params.ticketSerials || []).map(s => String(s || '').trim()).filter(Boolean));
++  const bookSet = new Set((params.bookSerials || []).map(b => String(b || '').trim()).filter(Boolean));
++  const affectedSerials = new Set<string>(serialSet);
++  const affectedRaws = new Set<string>();
++  const affectedBooks = new Set<string>(bookSet);
++
++  if (serialSet.size > 0 || bookSet.size > 0) {
++    const nowIso = params.restockedAt || new Date().toISOString();
++    for (const st of snap.soldTickets) {
++      if (st.status !== 'SOLD') continue;
++      const matchTicket =
++        serialSet.has(st.serial) ||
++        serialSet.has(st.rawBarcode) ||
++        Boolean(st.bookSerial && st.ticketNo && serialSet.has(`${st.bookSerial}-${st.ticketNo}`));
++      const matchBook = Boolean(st.bookSerial && bookSet.has(st.bookSerial));
++      if (matchTicket || matchBook) {
++        st.status = 'RESTOCKED';
++        st.restockedAt = nowIso;
++        if (params.docNo) st.restockedDocNo = params.docNo;
++        if (st.serial) affectedSerials.add(st.serial);
++        if (st.rawBarcode) affectedRaws.add(st.rawBarcode);
++        if (st.bookSerial) affectedBooks.add(st.bookSerial);
++      }
++    }
++
++    for (const s of affectedSerials) {
++      const arr = snap.soldBySerial.get(s);
++      if (arr) {
++        const next = arr.filter(st => st.status === 'SOLD' || st.status === 'DAMAGED_LOCKED');
++        if (next.length > 0) snap.soldBySerial.set(s, next);
++        else snap.soldBySerial.delete(s);
++      }
++    }
++    for (const r of affectedRaws) {
++      const arr = snap.soldByRawBarcode.get(r);
++      if (arr) {
++        const next = arr.filter(st => st.status === 'SOLD' || st.status === 'DAMAGED_LOCKED');
++        if (next.length > 0) snap.soldByRawBarcode.set(r, next);
++        else snap.soldByRawBarcode.delete(r);
++      }
++    }
++    for (const b of affectedBooks) {
++      const arr = snap.soldByBookSerial.get(b);
++      if (arr) {
++        const next = arr.filter(st => st.status === 'SOLD' || st.status === 'DAMAGED_LOCKED');
++        if (next.length > 0) snap.soldByBookSerial.set(b, next);
++        else snap.soldByBookSerial.delete(b);
++      }
++    }
++  }
++
++  if (params.newTxs && params.newTxs.length > 0) {
++    const existingIds = new Set(snap.inventoryTxList.map(t => t.id));
++    for (let i = params.newTxs.length - 1; i >= 0; i--) {
++      const tx = params.newTxs[i];
++      if (tx && tx.id && !existingIds.has(tx.id)) {
++        snap.inventoryTxList.unshift(tx);
++        existingIds.add(tx.id);
++      }
++    }
++  }
++
++  soldVersionSeq += 1;
++  incrementalSoldUpdateCount += 1;
++  snap.version = soldVersionSeq;
++  if (params.soldRaw !== undefined) snap.soldRaw = params.soldRaw;
++  if (params.txsRaw !== undefined) snap.txsRaw = params.txsRaw;
++
++  return { applied: true, version: soldVersionSeq };
++}
++
++/**
++ * 跨分頁 / SSE 即時差異更新：
++ * - 若有帶 expectedBaseVersion 且與本機索引版號不連續（版本缺漏），自動標記需整批重建
++ * - 若版號連續或屬無斷層單筆 upsert，直接 O(k) 增量更新
++ */
++export function applyCrossTabDeltaToScanIndex(params: {
++  expectedBaseVersion?: number;
++  incomingVersion?: number;
++  upsertedSales?: ScratchSale[];
++  upsertedSoldTickets?: SoldTicketRecord[];
++  upsertedTxs?: InventoryTransaction[];
++  updatedProducts?: ScratchProduct[];
++  salesRaw?: string | null;
++  soldRaw?: string | null;
++  txsRaw?: string | null;
++  prodsRaw?: string | null;
++}): { mode: 'incremental_applied' | 'version_gap_rebuild_scheduled' | 'cold_uninitialized'; version: number } {
++  if (!activeSoldSnapshot) {
++    return { mode: 'cold_uninitialized', version: soldVersionSeq };
++  }
++
++  if (
++    typeof params.expectedBaseVersion === 'number' &&
++    params.expectedBaseVersion !== activeSoldSnapshot.version
++  ) {
++    // 版本缺漏：清除舊快照，讓下一次查詢或背景重建程序完整重建後整批切換
++    activeSoldSnapshot = null;
++    return { mode: 'version_gap_rebuild_scheduled', version: soldVersionSeq };
++  }
++
++  const snap = activeSoldSnapshot;
++
++  if (params.updatedProducts && activeProductSnapshot && params.prodsRaw !== undefined) {
++    productVersionSeq += 1;
++    incrementalProductUpdateCount += 1;
++    activeProductSnapshot = {
++      ...activeProductSnapshot,
++      version: productVersionSeq,
++      prodsRaw: params.prodsRaw,
++      products: params.updatedProducts,
++      index: buildProductBarcodeCache(
++        params.updatedProducts,
++        activeProductSnapshot.purchaseOrders,
++        activeProductSnapshot.transfers
++      )
++    };
++  }
++
++  for (const sale of params.upsertedSales || []) {
++    if (!sale || !sale.id) continue;
++    if (sale.status === 'voided') {
++      applyIncrementalVoidToScanIndex({
++        voidedSale: sale,
++        voidTxs: [],
++        salesRaw: params.salesRaw ?? snap.salesRaw,
++        soldRaw: params.soldRaw ?? snap.soldRaw,
++        txsRaw: params.txsRaw ?? snap.txsRaw
++      });
++    } else {
++      applyIncrementalSaleToScanIndex({
++        sale,
++        newSoldRecords: [],
++        createdTxs: [],
++        salesRaw: params.salesRaw ?? snap.salesRaw,
++        soldRaw: params.soldRaw ?? snap.soldRaw,
++        txsRaw: params.txsRaw ?? snap.txsRaw
++      });
++    }
++  }
++
++  if (params.upsertedSoldTickets && params.upsertedSoldTickets.length > 0) {
++    const byKey = new Map<string, SoldTicketRecord>();
++    for (const st of snap.soldTickets) {
++      byKey.set(`${st.saleId || st.saleNo}::${st.serial}`, st);
++    }
++    for (const incoming of params.upsertedSoldTickets) {
++      if (!incoming || !incoming.serial) continue;
++      const key = `${incoming.saleId || incoming.saleNo}::${incoming.serial}`;
++      const existing = byKey.get(key);
++      if (!existing) {
++        snap.soldTickets.unshift(incoming);
++        byKey.set(key, incoming);
++        if (incoming.status === 'SOLD' || incoming.status === 'DAMAGED_LOCKED') {
++          unshiftMapArray(snap.soldBySerial, incoming.serial, incoming);
++          unshiftMapArray(snap.soldByRawBarcode, incoming.rawBarcode, incoming);
++          unshiftMapArray(snap.soldByBookSerial, incoming.bookSerial, incoming);
++        }
++      } else if (existing.status !== incoming.status) {
++        Object.assign(existing, incoming);
++        if (incoming.status !== 'SOLD' && incoming.status !== 'DAMAGED_LOCKED') {
++          for (const [m, k] of [
++            [snap.soldBySerial, incoming.serial],
++            [snap.soldByRawBarcode, incoming.rawBarcode],
++            [snap.soldByBookSerial, incoming.bookSerial]
++          ] as Array<[Map<string, SoldTicketRecord[]>, string | undefined]>) {
++            if (!k) continue;
++            const arr = m.get(k);
++            if (arr) {
++              const filtered = arr.filter(x => x.status === 'SOLD' || x.status === 'DAMAGED_LOCKED');
++              if (filtered.length > 0) m.set(k, filtered);
++              else m.delete(k);
++            }
++          }
++        }
++      }
++    }
++  }
++
++  if (params.upsertedTxs && params.upsertedTxs.length > 0) {
++    const existingIds = new Set(snap.inventoryTxList.map(t => t.id));
++    for (const tx of params.upsertedTxs) {
++      if (tx && tx.id && !existingIds.has(tx.id)) {
++        snap.inventoryTxList.unshift(tx);
++        existingIds.add(tx.id);
++      }
++    }
++  }
++
++  soldVersionSeq = typeof params.incomingVersion === 'number' ? params.incomingVersion : soldVersionSeq + 1;
++  incrementalSoldUpdateCount += 1;
++  snap.version = soldVersionSeq;
++  if (params.salesRaw !== undefined) snap.salesRaw = params.salesRaw;
++  if (params.soldRaw !== undefined) snap.soldRaw = params.soldRaw;
++  if (params.txsRaw !== undefined) snap.txsRaw = params.txsRaw;
++
++  return { mode: 'incremental_applied', version: soldVersionSeq };
++}
++
++/**
++ * 背景非同步 / Worker 整批建立新索引後原子切換指標（重建期間若無有效舊索引則維持 rebuilding 阻擋未知票號）
++ */
++export async function rebuildSoldStatusIndexAtomicSwap(params: {
++  soldRaw: string | null;
++  salesRaw: string | null;
++  txsRaw: string | null;
++}): Promise<SoldStatusIndexSnapshot> {
++  const hadActiveSnapshot = Boolean(activeSoldSnapshot);
++  if (!hadActiveSnapshot) {
++    readinessState = 'rebuilding';
++  }
++  await Promise.resolve();
++  const soldTickets: SoldTicketRecord[] = params.soldRaw ? JSON.parse(params.soldRaw) : [];
++  const sales: ScratchSale[] = params.salesRaw ? JSON.parse(params.salesRaw) : [];
++  const inventoryTxList: InventoryTransaction[] = params.txsRaw ? JSON.parse(params.txsRaw) : [];
++
++  const nextSnapshot = buildSoldStatusSnapshotFromArrays({
++    soldRaw: params.soldRaw,
++    salesRaw: params.salesRaw,
++    txsRaw: params.txsRaw,
++    soldTickets: Array.isArray(soldTickets) ? soldTickets : [],
++    sales: Array.isArray(sales) ? sales : [],
++    inventoryTxList: Array.isArray(inventoryTxList) ? inventoryTxList : []
++  });
++
++  fullSoldRebuildCount += 1;
++  // 單一指標整批原子切換
++  activeSoldSnapshot = nextSnapshot;
++  if (forcedNotReadyReason === null) {
++    readinessState = 'ready';
++  }
++  return nextSnapshot;
++}
++
++export function getCachedSalesSnapshotIfRawMatches(salesRaw: string | null): ScratchSale[] | null {
++  if (typeof salesRaw === 'string' && salesRaw.length > 0 && activeSoldSnapshot && activeSoldSnapshot.salesRaw === salesRaw) {
++    return activeSoldSnapshot.sales;
++  }
++  return null;
++}
++
++export function isScanIndexReady(): { ready: boolean; state: ScanIndexReadiness; reason: string | null } {
++  if (forcedNotReadyReason !== null || readinessState !== 'ready') {
++    return {
++      ready: false,
++      state: readinessState === 'ready' ? 'uninitialized' : readinessState,
++      reason: forcedNotReadyReason || `SCAN_INDEX_${readinessState.toUpperCase()}`
++    };
++  }
++  return {
++    ready: true,
++    state: 'ready',
++    reason: null
++  };
++}
++
++export function setScanIndexReadinessState(state: ScanIndexReadiness, reason: string | null = null): void {
++  readinessState = state;
++  forcedNotReadyReason = state === 'ready' ? null : reason || `SCAN_INDEX_${state.toUpperCase()}`;
++}
++
++export function getScanIndexDiagnostics(): ScanIndexDiagnostics {
++  return {
++    readiness: readinessState,
++    notReadyReason: forcedNotReadyReason,
++    soldIndexVersion: activeSoldSnapshot?.version ?? soldVersionSeq,
++    productIndexVersion: activeProductSnapshot?.version ?? productVersionSeq,
++    fullSoldRebuildCount,
++    incrementalSoldUpdateCount,
++    fullProductRebuildCount,
++    incrementalProductUpdateCount,
++    indexedTicketCount: activeSoldSnapshot?.activeSaleByTicket.size ?? 0,
++    indexedWholeBookCount: activeSoldSnapshot?.activeSaleByWholeBook.size ?? 0,
++    cachedSalesCount: activeSoldSnapshot?.sales.length ?? 0
++  };
++}
++
++export function resetIncrementalScanIndexForTest(): void {
++  activeSoldSnapshot = null;
++  activeProductSnapshot = null;
++  readinessState = 'ready';
++  forcedNotReadyReason = null;
++  soldVersionSeq = 0;
++  productVersionSeq = 0;
++  fullSoldRebuildCount = 0;
++  incrementalSoldUpdateCount = 0;
++  fullProductRebuildCount = 0;
++  incrementalProductUpdateCount = 0;
++}
+diff -ruN a/src/__tests__/R7-p0-ops-and-perf-20261221.test.ts b/src/__tests__/R7-p0-ops-and-perf-20261221.test.ts
+--- a/src/__tests__/R7-p0-ops-and-perf-20261221.test.ts	2026-12-21 10:16:06.606302193 +0000
++++ b/src/__tests__/R7-p0-ops-and-perf-20261221.test.ts	2026-12-21 10:16:06.524924518 +0000
+@@ -1,3 +1,7 @@
++import fs from 'node:fs';
++import os from 'node:os';
++import path from 'node:path';
++import { performance } from 'node:perf_hooks';
+ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+ import {
+   api,
+@@ -12,7 +16,7 @@
+   executeAtomicCloudMutation,
+   reconcilePendingAtomicOps
+ } from '../services/cloudSync';
+-import { ScratchSale, UserAccount } from '../types';
++import { ScratchProduct, ScratchSale, SoldTicketRecord, UserAccount } from '../types';
+ import {
+   ChunkLoadFailureError,
+   createRetryableLazyComponent,
+@@ -26,6 +30,187 @@
+   type AppModuleLoaders,
+   type AppModulePayloads
+ } from '../utils/sessionLoadCoordinator';
++import { createSharedCloudStore, isStoreDomainError } from '../server/sharedCloudStore';
++
++function computePercentiles(samplesMs: number[]): { p50: number; p95: number; min: number; max: number; mean: number } {
++  if (samplesMs.length === 0) return { p50: 0, p95: 0, min: 0, max: 0, mean: 0 };
++  const sorted = [...samplesMs].sort((a, b) => a - b);
++  const pick = (q: number) => {
++    const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(q * sorted.length) - 1));
++    return Number(sorted[idx].toFixed(4));
++  };
++  const sum = sorted.reduce((acc, v) => acc + v, 0);
++  return {
++    p50: pick(0.5),
++    p95: pick(0.95),
++    min: Number(sorted[0].toFixed(4)),
++    max: Number(sorted[sorted.length - 1].toFixed(4)),
++    mean: Number((sum / sorted.length).toFixed(4))
++  };
++}
++
++function createInMemoryW3cIndexedDb(): IDBFactory {
++  interface MemIndex {
++    name: string;
++    keyPath: string | string[];
++    unique: boolean;
++  }
++  interface MemStore {
++    name: string;
++    keyPath: string | string[];
++    indexes: Map<string, MemIndex>;
++    records: Map<string, any>;
++  }
++  interface MemDb {
++    name: string;
++    version: number;
++    stores: Map<string, MemStore>;
++  }
++
++  const dbs = new Map<string, MemDb>();
++  const encodeKey = (k: any): string =>
++    Array.isArray(k) ? JSON.stringify(k.map(p => (p === undefined ? null : p))) : JSON.stringify(k);
++  const extractKey = (val: any, kp: string | string[]): any =>
++    Array.isArray(kp) ? kp.map(p => val?.[p]) : val?.[kp];
++
++  const makeAsyncReq = <T>(compute: () => T): IDBRequest<T> => {
++    const req: any = { result: undefined, error: null, onsuccess: null, onerror: null };
++    queueMicrotask(() => {
++      try {
++        req.result = compute();
++        if (typeof req.onsuccess === 'function') req.onsuccess({ target: req });
++      } catch (err) {
++        req.error = err;
++        if (typeof req.onerror === 'function') req.onerror({ target: req });
++      }
++    });
++    return req as IDBRequest<T>;
++  };
++
++  return {
++    open(name: string, version = 1): IDBOpenDBRequest {
++      const req: any = { result: undefined, error: null, onupgradeneeded: null, onsuccess: null, onerror: null };
++      queueMicrotask(() => {
++        try {
++          let dbState = dbs.get(name);
++          const needsUpgrade = !dbState || version > dbState.version;
++          if (!dbState) {
++            dbState = { name, version, stores: new Map() };
++            dbs.set(name, dbState);
++          } else if (needsUpgrade) {
++            dbState.version = version;
++          }
++
++          const wrapStore = (st: MemStore, onOpScheduled?: () => void) => ({
++            name: st.name,
++            keyPath: st.keyPath,
++            indexNames: {
++              contains: (idxName: string) => st.indexes.has(idxName),
++              length: st.indexes.size
++            },
++            createIndex(idxName: string, keyPath: string | string[], opts?: IDBIndexParameters) {
++              st.indexes.set(idxName, { name: idxName, keyPath, unique: Boolean(opts?.unique) });
++              return { name: idxName, keyPath };
++            },
++            put(value: any) {
++              onOpScheduled?.();
++              return makeAsyncReq(() => {
++                const k = encodeKey(extractKey(value, st.keyPath));
++                st.records.set(k, structuredClone(value));
++                return k;
++              });
++            },
++            get(key: any) {
++              onOpScheduled?.();
++              return makeAsyncReq(() => {
++                const hit = st.records.get(encodeKey(key));
++                return hit === undefined ? undefined : structuredClone(hit);
++              });
++            },
++            getAll() {
++              onOpScheduled?.();
++              return makeAsyncReq(() => Array.from(st.records.values()).map(v => structuredClone(v)));
++            },
++            index(idxName: string) {
++              const idxDef = st.indexes.get(idxName);
++              if (!idxDef) throw new Error(`Index not found: ${idxName}`);
++              return {
++                name: idxDef.name,
++                keyPath: idxDef.keyPath,
++                getAll(queryKey?: any) {
++                  onOpScheduled?.();
++                  return makeAsyncReq(() => {
++                    const all = Array.from(st.records.values());
++                    if (queryKey === undefined) return all.map(v => structuredClone(v));
++                    const targetEncoded = encodeKey(queryKey);
++                    return all
++                      .filter(v => encodeKey(extractKey(v, idxDef.keyPath)) === targetEncoded)
++                      .map(v => structuredClone(v));
++                  });
++                }
++              };
++            }
++          });
++
++          const dbHandle: any = {
++            name: dbState.name,
++            version: dbState.version,
++            objectStoreNames: {
++              contains: (sName: string) => dbState!.stores.has(sName)
++            },
++            createObjectStore(sName: string, opts?: IDBObjectStoreParameters) {
++              const st: MemStore = {
++                name: sName,
++                keyPath: (opts?.keyPath as string | string[]) || 'id',
++                indexes: new Map(),
++                records: new Map()
++              };
++              dbState!.stores.set(sName, st);
++              return wrapStore(st);
++            },
++            transaction(storeNames: string | string[]) {
++              const names = Array.isArray(storeNames) ? storeNames : [storeNames];
++              let scheduledOps = 0;
++              const tx: any = {
++                error: null,
++                oncomplete: null,
++                onerror: null,
++                onabort: null,
++                objectStore(sName: string) {
++                  if (!names.includes(sName)) throw new Error(`Store ${sName} not in transaction`);
++                  const st = dbState!.stores.get(sName);
++                  if (!st) throw new Error(`ObjectStore ${sName} does not exist`);
++                  return wrapStore(st, () => {
++                    scheduledOps += 1;
++                  });
++                }
++              };
++              // Complete transaction on macrotask after queued microtask requests finish
++              setTimeout(() => {
++                void scheduledOps;
++                if (typeof tx.oncomplete === 'function') tx.oncomplete({ target: tx });
++              }, 0);
++              return tx as IDBTransaction;
++            },
++            close() {}
++          };
++
++          req.result = dbHandle;
++          if (needsUpgrade && typeof req.onupgradeneeded === 'function') {
++            req.onupgradeneeded({ target: req });
++          }
++          if (typeof req.onsuccess === 'function') {
++            req.onsuccess({ target: req });
++          }
++        } catch (err) {
++          req.error = err;
++          if (typeof req.onerror === 'function') req.onerror({ target: req });
++        }
++      });
++      return req as IDBOpenDBRequest;
++    }
++  } as unknown as IDBFactory;
++}
+ 
+ class MemoryStorage implements Storage {
+   private store = new Map<string, string>();
+@@ -545,7 +730,7 @@
+       expect(api.getInventoryVerificationState().inventoryVerified).toBe(false);
+       const blockedSale = await api.createSale({
+         storeId: 'BRANCH_A',
+-        cashier: '朝富店員A',
++        cashierName: '朝富店員A',
+         paymentMethod: 'cash',
+         items: [
+           {
+@@ -1062,4 +1247,858 @@
+       expect(fetchedCollectionPaths.length).toBe(1);
+     });
+   });
++
++  describe('Batch 3: 掃碼索引增量更新、索引未就緒安全阻擋、歷史銷售移轉 IndexedDB 與效能基準對帳', () => {
++    const baseProduct: ScratchProduct = {
++      id: 'scratch-200-6875',
++      gameNo: '5172',
++      name: '(200元)猜拳高手',
++      denomination: 200,
++      ticketsPerBook: 100,
++      bookPrice: 20000,
++      commissionRate: 0.1,
++      costPerBook: 18000,
++      barcode: '4710005172001',
++      barcodePrefix: '5172',
++      qrFormat: 'TWL-5172',
++      winRate: 70,
++      topPrize: '200萬元',
++      topPrizeCount: 5,
++      status: 'active',
++      publishDate: '2026-01-01',
++      redemptionEndDate: '2028-03-31',
++      currentStock: 600,
++      stockHQ: { books: 0, looseTickets: 0 },
++      stockBranchC: { books: 0, looseTickets: 0 },
++      stockBranchA: { books: 1, looseTickets: 500 },
++      stockBranchB: { books: 0, looseTickets: 0 },
++      inTransitBranchA: 0,
++      inTransitBranchB: 0,
++      inTransitBranchC: 0,
++      safetyStockBooks: 2,
++      primaryBin: 'A-01',
++      updatedAt: '2026-12-01T10:00:00.000Z',
++      activeBookInventory: {
++        HQ: [],
++        BRANCH_C: [],
++        BRANCH_A: [
++          {
++            bookSerial: '5172-021891',
++            startTicket: '5172-021891-001',
++            endTicket: '5172-021891-100',
++            ticketCount: 100,
++            ticketBarcodes: [],
++            status: 'OPENED_AT_COUNTER',
++            scannedAt: '2026-12-01T10:00:00+08:00',
++            scannedBy: 'admin',
++            remainingTickets: 100
++          }
++        ],
++        BRANCH_B: []
++      }
++    };
++
++    const superAdminSession: UserAccount = {
++      id: 'u-admin-hq',
++      username: 'admin',
++      name: '總店最高主管',
++      title: '系統總管理員',
++      role: 'admin',
++      storeId: 'HQ',
++      storeName: '總店',
++      avatarColor: '#10B981',
++      phone: '04-22558888',
++      email: 'admin@example.com',
++      lastLogin: '2026-12-21 08:00:00',
++      isActive: true,
++      permissions: {
++        canConfigureBackend: true,
++        canCreatePO: true,
++        canReceivePO: true,
++        canDispatchTransfer: true,
++        canReceiveTransfer: true,
++        canPOSSale: true,
++        canStocktake: true,
++        canManageAccounts: true,
++        canViewReports: true,
++        canDeleteRecords: true,
++        canViewCostAndProfit: true
++      }
++    };
++
++    beforeEach(() => {
++      api.resetScanIndexForTest();
++      api.confirmInventoryVerificationAfterCheck('測試主管');
++      api.setCriticalModuleLoadGuard({
++        permissionsLoaded: true,
++        inventoryLoaded: true,
++        missingModules: []
++      });
++      memStorage.seedRaw('scratch_wms_accounts', [superAdminSession]);
++      memStorage.seedRaw('scratch_wms_current_user', superAdminSession);
++      (globalThis as any).sessionStorage.setItem('scratch_wms_session_user_id', superAdminSession.id);
++    });
++
++    afterEach(() => {
++      api.resetScanIndexForTest();
++    });
++
++    it('銷售成交、作廢沖正、再進貨解鎖與跨分頁差異更新均採 O(k) 版本化增量更新，僅冷啟動或版本缺漏才整批重建', async () => {
++      globalThis.fetch = vi.fn(async () => {
++        return new Response(
++          JSON.stringify({ ok: true, committed: true, verifiedCommit: true, storageBackend: 'firestore_shared', version: 1 }),
++          { status: 200, headers: { 'Content-Type': 'application/json' } }
++        );
++      }) as any;
++
++      memStorage.seedRaw('scratch_wms_products', [baseProduct]);
++      memStorage.seedRaw('scratch_wms_sales', []);
++      memStorage.seedRaw('scratch_wms_sold_tickets', []);
++      memStorage.seedRaw('scratch_wms_inventory_tx', []);
++      memStorage.seedRaw('scratch_wms_pos', []);
++      memStorage.seedRaw('scratch_wms_transfers', []);
++
++      // 1. 冷啟動首次掃碼：建立第 1 次完整快照 (fullSoldRebuildCount === 1)
++      const firstCheck = api.checkBarcodeSoldStatusRealtime('5172-021891-001', { storeId: 'BRANCH_A' });
++      expect(firstCheck.isBlocked).toBe(false);
++      expect(api.getScanIndexDiagnostics().fullSoldRebuildCount).toBe(1);
++
++      // 2. 銷售成交後第 1 次掃碼：O(k) 增量更新，fullSoldRebuildCount 維持 1（零全表重建！）
++      const saleRes = await api.createSale({
++        storeId: 'BRANCH_A',
++        cashier: '朝富店員A',
++        cashierName: '朝富店員A',
++        paymentMethod: 'cash',
++        items: [
++          {
++            productId: baseProduct.id,
++            gameNo: baseProduct.gameNo,
++            name: baseProduct.name,
++            denomination: 200,
++            barcode: '5172-021891-001',
++            ticketSerial: '5172-021891-001',
++            bookSerial: '5172-021891',
++            saleType: 'single_ticket',
++            qty: 1,
++            unitPrice: 200,
++            totalAmount: 200
++          }
++        ]
++      });
++      expect(saleRes.ok).toBe(true);
++
++      const postSaleSoldCheck = api.checkBarcodeSoldStatusRealtime('5172-021891-001', { storeId: 'BRANCH_A' });
++      expect(postSaleSoldCheck.isBlocked).toBe(true);
++      expect(postSaleSoldCheck.isSold).toBe(true);
++      expect(postSaleSoldCheck.errorCode).toBe('TICKET_ALREADY_SOLD');
++
++      const postSaleNextTicketCheck = api.checkBarcodeSoldStatusRealtime('5172-021891-002', { storeId: 'BRANCH_A' });
++      expect(postSaleNextTicketCheck.isBlocked).toBe(false);
++      expect(api.getScanIndexDiagnostics().fullSoldRebuildCount).toBe(1);
++      expect(api.getScanIndexDiagnostics().incrementalSoldUpdateCount).toBeGreaterThanOrEqual(1);
++
++      // 3. 銷售沖正/作廢後掃碼：O(k) 增量解除票號鎖定，fullSoldRebuildCount 仍維持 1
++      const voidRes = await api.voidSaleOrder({
++        saleId: saleRes.sale!.id,
++        reason: '刷錯張號立即沖正',
++        operatorName: '總店最高主管'
++      });
++      expect(voidRes.ok).toBe(true);
++
++      const postVoidCheck = api.checkBarcodeSoldStatusRealtime('5172-021891-001', { storeId: 'BRANCH_A' });
++      expect(postVoidCheck.isBlocked).toBe(false);
++      expect(api.getScanIndexDiagnostics().fullSoldRebuildCount).toBe(1);
++
++      // 4. 跨分頁連續版號差異更新：O(k) 增量寫入新票號鎖定，fullSoldRebuildCount 仍維持 1
++      const curVersion = api.getScanIndexDiagnostics().soldIndexVersion;
++      const crossTabSale: ScratchSale = buildNormalChaofuSale('cross-tab-sale-009', 200);
++      crossTabSale.ticketSerials = ['5172-021891-009'];
++      crossTabSale.items = [
++        {
++          productId: baseProduct.id,
++          gameNo: baseProduct.gameNo,
++          name: baseProduct.name,
++          denomination: 200,
++          barcode: '5172-021891-009',
++          ticketSerial: '5172-021891-009',
++          bookSerial: '5172-021891',
++          saleType: 'single_ticket',
++          qty: 1,
++          unitPrice: 200,
++          totalAmount: 200
++        }
++      ];
++      const crossTabSoldRec: SoldTicketRecord = {
++        serial: '5172-021891-009',
++        rawBarcode: '5172-021891-009',
++        gameNo: '5172',
++        productName: baseProduct.name,
++        denomination: 200,
++        bookSerial: '5172-021891',
++        ticketNo: '009',
++        saleId: crossTabSale.id,
++        saleNo: crossTabSale.saleNo,
++        storeId: 'BRANCH_A',
++        storeName: '台中朝富店',
++        cashier: '跨分頁收銀台B',
++        workstationId: 'WS-1025',
++        soldAt: '2026-12-21 10:00:00',
++        status: 'SOLD'
++      };
++      const nextSalesArr = [crossTabSale, ...JSON.parse(memStorage.getItem('scratch_wms_sales') || '[]')];
++      const nextSoldArr = [crossTabSoldRec, ...JSON.parse(memStorage.getItem('scratch_wms_sold_tickets') || '[]')];
++      memStorage.setItem('scratch_wms_sales', JSON.stringify(nextSalesArr));
++      memStorage.setItem('scratch_wms_sold_tickets', JSON.stringify(nextSoldArr));
++
++      const deltaApplied = api.applyCrossTabScanDelta({
++        expectedBaseVersion: curVersion,
++        incomingVersion: curVersion + 1,
++        upsertedSales: [crossTabSale],
++        upsertedSoldTickets: [crossTabSoldRec],
++        salesRaw: memStorage.getItem('scratch_wms_sales'),
++        soldRaw: memStorage.getItem('scratch_wms_sold_tickets')
++      });
++      expect(deltaApplied.mode).toBe('incremental_applied');
++      expect(api.getScanIndexDiagnostics().fullSoldRebuildCount).toBe(1);
++      expect(api.checkBarcodeSoldStatusRealtime('5172-021891-009', { storeId: 'BRANCH_A' }).isBlocked).toBe(true);
++
++      // 5. 版本缺漏時：排程整批原子切換重建 (rebuildScanIndexAtomicSwap)
++      const gapRes = api.applyCrossTabScanDelta({
++        expectedBaseVersion: 999999,
++        upsertedSales: []
++      });
++      expect(gapRes.mode).toBe('version_gap_rebuild_scheduled');
++      await api.rebuildScanIndexAtomicSwap();
++      expect(api.getScanIndexDiagnostics().fullSoldRebuildCount).toBe(2);
++      expect(api.checkBarcodeSoldStatusRealtime('5172-021891-009', { storeId: 'BRANCH_A' }).isBlocked).toBe(true);
++    });
++
++    it('掃碼索引未就緒或損毀時強制 Fail-Closed (SCAN_INDEX_NOT_READY)，未知票號絕不視為可售', async () => {
++      memStorage.seedRaw('scratch_wms_products', [baseProduct]);
++      memStorage.seedRaw('scratch_wms_sales', []);
++      memStorage.seedRaw('scratch_wms_sold_tickets', []);
++      memStorage.seedRaw('scratch_wms_inventory_tx', []);
++
++      // 模擬背景索引重建尚未就緒
++      api.setScanIndexReadinessForTest('rebuilding', 'COLD_START_REBUILDING');
++
++      const unknownSerialCheck = api.checkBarcodeSoldStatusRealtime('5172-021891-088', { storeId: 'BRANCH_A' });
++      expect(unknownSerialCheck.isBlocked).toBe(true);
++      expect(unknownSerialCheck.isSold).toBe(false);
++      expect(unknownSerialCheck.errorCode).toBe('SCAN_INDEX_NOT_READY');
++
++      const blockedCheckout = await api.createSale({
++        storeId: 'BRANCH_A',
++        cashier: '朝富店員A',
++        paymentMethod: 'cash',
++        items: [
++          {
++            productId: baseProduct.id,
++            gameNo: baseProduct.gameNo,
++            name: baseProduct.name,
++            denomination: 200,
++            barcode: '5172-021891-088',
++            ticketSerial: '5172-021891-088',
++            saleType: 'single_ticket',
++            qty: 1,
++            unitPrice: 200,
++            totalAmount: 200
++          }
++        ]
++      });
++      expect(blockedCheckout.ok).toBe(false);
++      expect(blockedCheckout.errorCode).toBe('SCAN_INDEX_NOT_READY');
++
++      // 索引就緒後立即恢復正常可售判定
++      api.setScanIndexReadinessForTest('ready');
++      const readyCheck = api.checkBarcodeSoldStatusRealtime('5172-021891-088', { storeId: 'BRANCH_A' });
++      expect(readyCheck.isBlocked).toBe(false);
++
++      // 模擬本機銷售資料損毀導致重建例外：同樣必須 Fail-Closed 回傳 SCAN_INDEX_NOT_READY
++      api.resetScanIndexForTest();
++      memStorage.setItem('scratch_wms_sales', '{corrupted-json');
++      const corruptedCheck = api.checkBarcodeSoldStatusRealtime('5172-021891-099', { storeId: 'BRANCH_A' });
++      expect(corruptedCheck.isBlocked).toBe(true);
++      expect(corruptedCheck.errorCode).toBe('SCAN_INDEX_NOT_READY');
++    });
++
++    it('歷史銷售明細分批移轉至 IndexedDB：支援店別、營業日、票號索引查詢，移轉前後筆數與總金額零差額且可完整回復', async () => {
++      const origIdb = (globalThis as any).indexedDB;
++      (globalThis as any).indexedDB = createInMemoryW3cIndexedDb();
++      try {
++        const stores = ['HQ', 'BRANCH_A', 'BRANCH_B'] as const;
++        const dates = ['2026-10-15T04:00:00.000Z', '2026-11-20T04:00:00.000Z', '2026-12-20T04:00:00.000Z'];
++        const historicalSales: ScratchSale[] = [];
++        let expectedGrandTotal = 0;
++        let expectedBranchADec20Amount = 0;
++
++        for (let i = 1; i <= 600; i++) {
++          const storeId = stores[i % 3];
++          const saleDate = dates[i % 3];
++          const amount = (1 + (i % 4)) * 200;
++          const serial = `5172-${String(100000 + Math.floor(i / 100)).slice(0, 6)}-${String((i % 100) + 1).padStart(3, '0')}`;
++          const sale: ScratchSale = {
++            ...buildNormalChaofuSale(`hist-${i}`, amount, saleDate),
++            storeId,
++            ticketSerials: [serial],
++            items: [
++              {
++                productId: baseProduct.id,
++                gameNo: '5172',
++                name: baseProduct.name,
++                denomination: 200,
++                barcode: serial,
++                ticketSerial: serial,
++                saleType: 'single_ticket',
++                qty: amount / 200,
++                unitPrice: 200,
++                totalAmount: amount
++              }
++            ]
++          };
++          historicalSales.push(sale);
++          expectedGrandTotal += amount;
++          if (storeId === 'BRANCH_A' && saleDate.startsWith('2026-12-20')) {
++            expectedBranchADec20Amount += amount;
++          }
++        }
++
++        memStorage.seedRaw('scratch_wms_sales', historicalSales);
++
++        const migRes = await api.migrateHistoricalSalesToIdb({
++          batchSize: 150,
++          hotRetentionDays: 14,
++          archiveColdFromLocalStorage: true
++        });
++        expect(migRes.ok).toBe(true);
++        expect(migRes.manifest?.parityVerified).toBe(true);
++        expect(migRes.manifest?.batchCount).toBe(4);
++        expect(migRes.manifest?.beforeCount).toBe(600);
++        expect(migRes.manifest?.afterCount).toBe(600);
++        expect(migRes.manifest?.beforeTotalAmount).toBe(expectedGrandTotal);
++        expect(migRes.manifest?.afterTotalAmount).toBe(expectedGrandTotal);
++        expect(migRes.manifest?.reversibleBackupPresent).toBe(true);
++
++        // localStorage 冷資料已歸檔縮減，僅保留近期熱資料
++        const remainingHotInLs: ScratchSale[] = JSON.parse(memStorage.getItem('scratch_wms_sales') || '[]');
++        expect(remainingHotInLs.length).toBeLessThan(600);
++        expect(remainingHotInLs.length).toBe(200);
++
++        // IndexedDB 支援依「店別 + 營業日」與「票號」精準查詢全量歷史明細
++        const byStoreAndDate = await api.queryHistoricalSalesIdb({
++          storeId: 'BRANCH_A',
++          businessDate: '2026-12-20'
++        });
++        expect(byStoreAndDate.ok).toBe(true);
++        expect(byStoreAndDate.totalAmount).toBe(expectedBranchADec20Amount);
++
++        const targetTicket = historicalSales[37].ticketSerials![0];
++        const byTicket = await api.queryHistoricalSalesIdb({
++          ticketSerial: targetTicket
++        });
++        expect(byTicket.ok).toBe(true);
++        expect(byTicket.items.some(s => s.id === historicalSales[37].id)).toBe(true);
++
++        // 驗證可逆舊資料備份完整回復零流失
++        const rollbackRes = await api.rollbackHistoricalSalesIdb();
++        expect(rollbackRes.ok).toBe(true);
++        expect(rollbackRes.restoredCount).toBe(600);
++        expect(rollbackRes.restoredTotalAmount).toBe(expectedGrandTotal);
++        const restoredInLs: ScratchSale[] = JSON.parse(memStorage.getItem('scratch_wms_sales') || '[]');
++        expect(restoredInLs.length).toBe(600);
++      } finally {
++        if (origIdb === undefined) delete (globalThis as any).indexedDB;
++        else (globalThis as any).indexedDB = origIdb;
++      }
++    });
++
++    it('同機量化基準測試：1千 / 1萬 / 3萬筆銷售結帳後首次掃碼 P50/P95、連續掃碼 500 次零漏掃零重複、登入合併 30 次冷熱啟動', async () => {
++      globalThis.fetch = vi.fn(async () => {
++        return new Response(
++          JSON.stringify({ ok: true, committed: true, verifiedCommit: true, storageBackend: 'firestore_shared', version: 1 }),
++          { status: 200, headers: { 'Content-Type': 'application/json' } }
++        );
++      }) as any;
++
++      const scaleBenchmarks: Record<string, any> = {};
++
++      for (const scale of [1000, 10000, 30000]) {
++        api.resetScanIndexForTest();
++        const seededSales: ScratchSale[] = new Array(scale);
++        const seededSold: SoldTicketRecord[] = new Array(scale);
++        for (let i = 0; i < scale; i++) {
++          const bookNo = String(100000 + Math.floor(i / 100));
++          const ticketNo = String((i % 100) + 1).padStart(3, '0');
++          const serial = `5172-${bookNo}-${ticketNo}`;
++          seededSales[i] = {
++            id: `bench-sale-${scale}-${i}`,
++            saleNo: `SAL-B-${scale}-${i}`,
++            storeId: 'BRANCH_A',
++            saleDate: '2026-12-15T04:00:00.000Z',
++            cashier: '基準測試員',
++            paymentMethod: 'cash',
++            status: 'completed',
++            subtotalAmount: 200,
++            discountAmount: 0,
++            totalAmount: 200,
++            totalCommissionProfit: 20,
++            ticketSerials: [serial],
++            items: [
++              {
++                productId: baseProduct.id,
++                gameNo: '5172',
++                name: baseProduct.name,
++                denomination: 200,
++                barcode: serial,
++                ticketSerial: serial,
++                bookSerial: `5172-${bookNo}`,
++                saleType: 'single_ticket',
++                qty: 1,
++                unitPrice: 200,
++                totalAmount: 200
++              }
++            ]
++          };
++          seededSold[i] = {
++            serial,
++            rawBarcode: serial,
++            gameNo: '5172',
++            productName: baseProduct.name,
++            denomination: 200,
++            bookSerial: `5172-${bookNo}`,
++            ticketNo,
++            saleId: `bench-sale-${scale}-${i}`,
++            saleNo: `SAL-B-${scale}-${i}`,
++            storeId: 'BRANCH_A',
++            storeName: '台中朝富店',
++            cashier: '基準測試員',
++            workstationId: 'WS-1024',
++            soldAt: '2026-12-15 12:00:00',
++            status: 'SOLD'
++          };
++        }
++
++        const richStockProduct: ScratchProduct = {
++          ...baseProduct,
++          stockBranchA: { books: 10, looseTickets: 5000 }
++        };
++        memStorage.seedRaw('scratch_wms_products', [richStockProduct]);
++        memStorage.seedRaw('scratch_wms_sales', seededSales);
++        memStorage.seedRaw('scratch_wms_sold_tickets', seededSold);
++        memStorage.seedRaw('scratch_wms_inventory_tx', []);
++        memStorage.seedRaw('scratch_wms_pos', []);
++        memStorage.seedRaw('scratch_wms_transfers', []);
++
++        // 冷啟動首次全量建立索引計時
++        const tCold0 = performance.now();
++        api.checkBarcodeSoldStatusRealtime('5172-999999-001', { storeId: 'BRANCH_A' });
++        const coldBuildMs = Number((performance.now() - tCold0).toFixed(4));
++        const rebuildsBeforeLoop = api.getScanIndexDiagnostics().fullSoldRebuildCount;
++        expect(rebuildsBeforeLoop).toBe(1);
++
++        const postCheckoutFirstScanSamples: number[] = [];
++        const warmCacheScanSamples: number[] = [];
++        const warmGetSalesSamples: number[] = [];
++
++        for (let run = 1; run <= 21; run++) {
++          const newSerial = `5172-888888-${String(run).padStart(3, '0')}`;
++          const saleOut = await api.createSale({
++            storeId: 'BRANCH_A',
++            cashier: '基準收銀員',
++            paymentMethod: 'cash',
++            items: [
++              {
++                productId: richStockProduct.id,
++                gameNo: '5172',
++                name: richStockProduct.name,
++                denomination: 200,
++                barcode: newSerial,
++                ticketSerial: newSerial,
++                bookSerial: '5172-888888',
++                saleType: 'single_ticket',
++                qty: 1,
++                unitPrice: 200,
++                totalAmount: 200
++              }
++            ]
++          });
++          expect(saleOut.ok).toBe(true);
++
++          // 量測「結帳後首次掃碼」（R6 原本會因 SALES 字串改變而全量重掃 3 萬筆，R7 為增量索引直接命中）
++          const nextProbe = `5172-777777-${String(run).padStart(3, '0')}`;
++          const tScan0 = performance.now();
++          const checkRes = api.checkBarcodeSoldStatusRealtime(nextProbe, { storeId: 'BRANCH_A' });
++          postCheckoutFirstScanSamples.push(performance.now() - tScan0);
++          expect(checkRes.isBlocked).toBe(false);
++
++          // 量測快取命中下重複檢查剛售出票號
++          const tWarm0 = performance.now();
++          const soldRes = api.checkBarcodeSoldStatusRealtime(newSerial, { storeId: 'BRANCH_A' });
++          warmCacheScanSamples.push(performance.now() - tWarm0);
++          expect(soldRes.isBlocked).toBe(true);
++
++          // 量測增量索引命中時 api.getSales()
++          const tGet0 = performance.now();
++          const readSales = await api.getSales();
++          warmGetSalesSamples.push(performance.now() - tGet0);
++          expect(readSales.length).toBe(scale + run);
++        }
++
++        // 21 筆結帳期間，完整索引重建次數必須維持 1（零額外全表重建！）
++        expect(api.getScanIndexDiagnostics().fullSoldRebuildCount).toBe(1);
++
++        scaleBenchmarks[`sales_${scale}`] = {
++          coldInitialIndexBuildMs: coldBuildMs,
++          postCheckoutFirstScanMs: computePercentiles(postCheckoutFirstScanSamples),
++          warmCacheHitScanMs: computePercentiles(warmCacheScanSamples),
++          warmGetSalesMs: computePercentiles(warmGetSalesSamples),
++          fullRebuildCountAfter21Sales: api.getScanIndexDiagnostics().fullSoldRebuildCount
++        };
++      }
++
++      // 連續掃碼 500 次壓測：0 漏掃、0 重複入車、計算 P50 / P95
++      const continuousScanSamples: number[] = [];
++      const simulatedCart: any[] = [];
++      let duplicateBlockedCount = 0;
++      for (let i = 1; i <= 500; i++) {
++        const bookPart = String(650000 + Math.floor(i / 100));
++        const ticketPart = String((i % 100) + 1).padStart(3, '0');
++        const barcode = `5172-${bookPart}-${ticketPart}`;
++        const t0 = performance.now();
++        const check = api.checkBarcodeSoldStatusRealtime(barcode, {
++          storeId: 'BRANCH_A',
++          currentCartItems: simulatedCart,
++          saleType: 'single_ticket'
++        });
++        continuousScanSamples.push(performance.now() - t0);
++        expect(check.isBlocked).toBe(false);
++        simulatedCart.push({
++          productId: baseProduct.id,
++          gameNo: '5172',
++          name: baseProduct.name,
++          denomination: 200,
++          barcode,
++          ticketSerial: check.canonicalSerial,
++          bookSerial: `5172-${bookPart}`,
++          saleType: 'single_ticket',
++          qty: 1,
++          unitPrice: 200,
++          totalAmount: 200
++        });
++
++        // 立即驗證同碼二次誤刷 100% 攔截不重複入車
++        const dupCheck = api.checkBarcodeSoldStatusRealtime(barcode, {
++          storeId: 'BRANCH_A',
++          currentCartItems: simulatedCart,
++          saleType: 'single_ticket'
++        });
++        if (dupCheck.isBlocked && dupCheck.errorCode === 'ALREADY_IN_CART') {
++          duplicateBlockedCount += 1;
++        }
++      }
++      expect(simulatedCart.length).toBe(500);
++      expect(duplicateBlockedCount).toBe(500);
++
++      // 登入請求合併協調器 30 次冷載入與 30 次併發合併載入 P50 / P95
++      const coldCoordinatorSamples: number[] = [];
++      const coalescedCoordinatorSamples: number[] = [];
++      let coalescedHitCount = 0;
++      for (let i = 1; i <= 30; i++) {
++        const coord = createSessionLoadCoordinator();
++        const loaders: AppModuleLoaders = {
++          sessionUser: async () => superAdminSession,
++          stores: async () => [{ id: 'BRANCH_A', name: '台中朝富店' }] as any,
++          products: async () => [baseProduct],
++          sales: async () => [],
++          purchaseOrders: async () => [],
++          transfers: async () => [],
++          inventoryTransactions: async () => [],
++          userAccounts: async () => [superAdminSession]
++        };
++        const t0 = performance.now();
++        await coord.loadModules({
++          sessionKey: `cold-u-${i}`,
++          storeKey: 'BRANCH_A',
++          dataVersion: i,
++          loaders
++        });
++        coldCoordinatorSamples.push(performance.now() - t0);
++
++        const t1 = performance.now();
++        const [rA, rB] = await Promise.all([
++          coord.loadModules({ sessionKey: `warm-u-${i}`, storeKey: 'BRANCH_A', dataVersion: i, loaders }),
++          coord.loadModules({ sessionKey: `warm-u-${i}`, storeKey: 'BRANCH_A', dataVersion: i, loaders })
++        ]);
++        coalescedCoordinatorSamples.push(performance.now() - t1);
++        if (rA.coalesced || rB.coalesced) coalescedHitCount += 1;
++      }
++      expect(coalescedHitCount).toBe(30);
++
++      const continuous500Stats = computePercentiles(continuousScanSamples);
++      const reportSummary = {
++        scaleBenchmarks,
++        continuous500ScansMs: continuous500Stats,
++        coordinator30ColdMs: computePercentiles(coldCoordinatorSamples),
++        coordinator30CoalescedMs: computePercentiles(coalescedCoordinatorSamples)
++      };
++      console.info('[R7_BENCHMARK_METRICS]', JSON.stringify(reportSummary));
++
++      // 驗證 3 萬筆銷售下結帳後首次掃碼 P95 遠低於舊版全量重掃 (>30ms)，維持毫秒級即時回應
++      expect(scaleBenchmarks.sales_30000.postCheckoutFirstScanMs.p95).toBeLessThan(15);
++      expect(continuous500Stats.p95).toBeLessThan(10);
++    }, 60000);
++
++    it('隔離雙機搶售最後一張彩券、離線待傳佇列恢復與日結對帳：票號、營收、庫存及交班日結零差額', async () => {
++      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'r7-two-pos-race-'));
++      const prevKService = process.env.K_SERVICE;
++      delete process.env.K_SERVICE;
++      try {
++        const sharedBackend = createSharedCloudStore({
++          dbFilePath: path.join(tmpDir, 'isolated-shared-cloud.json'),
++          disableFirestore: true
++        });
++
++        const lastTicketProduct: ScratchProduct = {
++          ...baseProduct,
++          id: 'prod-last-ticket-500',
++          gameNo: '611',
++          name: '(500元)終極大獎',
++          denomination: 500,
++          ticketsPerBook: 50,
++          bookPrice: 25000,
++          commissionRate: 0.1,
++          currentStock: 2,
++          stockHQ: { books: 0, looseTickets: 0 },
++          stockBranchC: { books: 0, looseTickets: 0 },
++          stockBranchA: { books: 0, looseTickets: 2 },
++          stockBranchB: { books: 0, looseTickets: 0 }
++        };
++
++        await sharedBackend.saveSingleDoc('products', [lastTicketProduct]);
++
++        // 先售出第 1 張 (611-088001-049)，使 BRANCH_A 只剩最後 1 張 (611-088001-050)
++        const firstSale: ScratchSale = {
++          id: 'sale-pos1-first',
++          saleNo: 'SAL-C1-RACE-001',
++          storeId: 'BRANCH_A',
++          saleDate: '2026-12-21T02:00:00.000Z',
++          cashier: '朝富POS-1',
++          paymentMethod: 'cash',
++          status: 'completed',
++          subtotalAmount: 500,
++          discountAmount: 0,
++          totalAmount: 500,
++          totalCommissionProfit: 50,
++          netCashAmount: 500,
++          netReceivedAmount: 500,
++          ticketSerials: ['611-088001-049'],
++          items: [
++            {
++              productId: lastTicketProduct.id,
++              gameNo: '611',
++              name: lastTicketProduct.name,
++              denomination: 500,
++              barcode: '611-088001-049',
++              ticketSerial: '611-088001-049',
++              bookSerial: '611-088001',
++              saleType: 'single_ticket',
++              qty: 1,
++              unitPrice: 500,
++              totalAmount: 500
++            }
++          ]
++        };
++
++        await sharedBackend.executeAtomicMutation({
++          opId: 'op-pos1-first',
++          saleId: firstSale.id,
++          storeId: 'BRANCH_A',
++          stockDeltas: [{ productId: lastTicketProduct.id, stockKey: 'stockBranchA', dBooks: 0, dLoose: -1, ticketsPerBook: 50 }],
++          upserts: {
++            scratch_sales_v1: [firstSale],
++            scratch_sold_tickets_v1: [
++              {
++                serial: '611-088001-049',
++                rawBarcode: '611-088001-049',
++                gameNo: '611',
++                productName: lastTicketProduct.name,
++                denomination: 500,
++                bookSerial: '611-088001',
++                ticketNo: '049',
++                saleId: firstSale.id,
++                saleNo: firstSale.saleNo,
++                storeId: 'BRANCH_A',
++                storeName: '台中朝富店',
++                cashier: '朝富POS-1',
++                soldAt: '2026-12-21 10:00:00',
++                status: 'SOLD'
++              }
++            ]
++          }
++        });
++
++        // 兩台 POS 同時搶售最後 1 張 (611-088001-050)：伺服器最終原子檢查僅允許 1 台成交，另 1 台必須以 409 拒絕且庫存不得變負數
++        const buildContenderMutation = (posLabel: string, opId: string, saleId: string) => ({
++          opId,
++          saleId,
++          storeId: 'BRANCH_A' as const,
++          stockDeltas: [{ productId: lastTicketProduct.id, stockKey: 'stockBranchA' as const, dBooks: 0, dLoose: -1, ticketsPerBook: 50 }],
++          upserts: {
++            scratch_sales_v1: [
++              {
++                ...firstSale,
++                id: saleId,
++                saleNo: `SAL-${posLabel}`,
++                cashier: posLabel,
++                ticketSerials: ['611-088001-050'],
++                items: [{ ...firstSale.items[0], barcode: '611-088001-050', ticketSerial: '611-088001-050' }]
++              }
++            ],
++            scratch_sold_tickets_v1: [
++              {
++                serial: '611-088001-050',
++                rawBarcode: '611-088001-050',
++                gameNo: '611',
++                productName: lastTicketProduct.name,
++                denomination: 500,
++                bookSerial: '611-088001',
++                ticketNo: '050',
++                saleId,
++                saleNo: `SAL-${posLabel}`,
++                storeId: 'BRANCH_A',
++                storeName: '台中朝富店',
++                cashier: posLabel,
++                soldAt: '2026-12-21 10:01:00',
++                status: 'SOLD'
++              }
++            ]
++          }
++        });
++
++        const raceOutcomes = await Promise.allSettled([
++          sharedBackend.executeAtomicMutation(buildContenderMutation('POS-1', 'op-race-pos1', 'sale-race-pos1')),
++          sharedBackend.executeAtomicMutation(buildContenderMutation('POS-2', 'op-race-pos2', 'sale-race-pos2'))
++        ]);
++
++        const winners = raceOutcomes.filter(r => r.status === 'fulfilled');
++        const losers = raceOutcomes.filter(r => r.status === 'rejected') as PromiseRejectedResult[];
++        expect(winners.length).toBe(1);
++        expect(losers.length).toBe(1);
++        expect(isStoreDomainError(losers[0].reason)).toBe(true);
++        expect(losers[0].reason.statusCode).toBe(409);
++
++        // 離線佇列恢復測試：另一款彩券 (baseProduct 200元) 於斷網時排入佇列，恢復網路後透過 sharedBackend 補送且重複重送不重複扣庫
++        await sharedBackend.saveSingleDoc('products', [
++          ...(await sharedBackend.getSingleDoc('products')).payload,
++          { ...baseProduct, stockBranchA: { books: 0, looseTickets: 10 }, currentStock: 10 }
++        ]);
++
++        let networkOnline = false;
++        globalThis.fetch = vi.fn(async (input: any, init?: RequestInit) => {
++          const url = String(input);
++          if (!networkOnline) {
++            throw new TypeError('Failed to fetch: offline');
++          }
++          if (url.includes('/api/sync/atomic-transaction') && init?.method === 'POST') {
++            const body = JSON.parse(String(init.body || '{}'));
++            const res = await sharedBackend.executeAtomicMutation({
++              opId: body.opId,
++              saleId: body.saleId,
++              storeId: body.storeId,
++              stockDeltas: body.stockDeltas,
++              upserts: body.upserts
++            });
++            return new Response(JSON.stringify({ ok: true, committed: true, verifiedCommit: true, ...res }), {
++              status: 200,
++              headers: { 'Content-Type': 'application/json' }
++            });
++          }
++          return new Response(JSON.stringify({ ok: true }), { status: 200 });
++        }) as any;
++
++        const offlineSale: ScratchSale = {
++          ...buildNormalChaofuSale('sale-offline-recover-1', 200, '2026-12-21T03:00:00.000Z'),
++          ticketSerials: ['5172-021891-077']
++        };
++        const queuedOffline = await executeAtomicCloudMutation({
++          opId: 'op-offline-recover-1',
++          saleId: offlineSale.id,
++          storeId: 'BRANCH_A',
++          stockDeltas: [{ productId: baseProduct.id, stockKey: 'stockBranchA', dBooks: 0, dLoose: -1, ticketsPerBook: 100 }],
++          upserts: {
++            scratch_sales_v1: [offlineSale],
++            scratch_sold_tickets_v1: [
++              {
++                serial: '5172-021891-077',
++                rawBarcode: '5172-021891-077',
++                gameNo: '5172',
++                productName: baseProduct.name,
++                denomination: 200,
++                bookSerial: '5172-021891',
++                ticketNo: '077',
++                saleId: offlineSale.id,
++                saleNo: offlineSale.saleNo,
++                storeId: 'BRANCH_A',
++                storeName: '台中朝富店',
++                cashier: '朝富店員A',
++                soldAt: '2026-12-21 11:00:00',
++                status: 'SOLD'
++              }
++            ]
++          }
++        });
++        expect(queuedOffline.outcome).toBe('queued_offline');
++
++        networkOnline = true;
++        const replayFirst = await reconcilePendingAtomicOps({ onlyDue: false });
++        expect(replayFirst.confirmedIds).toContain(queuedOffline.opId);
++        const replayDuplicate = await reconcilePendingAtomicOps({ onlyDue: false });
++        expect(replayDuplicate.confirmedIds).toEqual([]);
++
++        // 對帳驗證：核對權威後端最終庫存、售出票號數、成交單據總營收與日結交班零差額
++        const finalProductsDoc = await sharedBackend.getSingleDoc('products');
++        const finalSalesDoc = await sharedBackend.getSingleDoc('sales');
++        const finalSoldDoc = await sharedBackend.getSingleDoc('sold_tickets');
++
++        const finalLastProd = (finalProductsDoc.payload as ScratchProduct[]).find(p => p.id === lastTicketProduct.id)!;
++        const finalBaseProd = (finalProductsDoc.payload as ScratchProduct[]).find(p => p.id === baseProduct.id)!;
++        expect(finalLastProd.stockBranchA.looseTickets).toBe(0);
++        expect(finalBaseProd.stockBranchA.looseTickets).toBe(9);
++
++        const committedSales = finalSalesDoc.payload as ScratchSale[];
++        const committedSold = finalSoldDoc.payload as SoldTicketRecord[];
++        expect(committedSales.length).toBe(3); // 500 + 500 + 200 = 1,200
++        expect(committedSold.length).toBe(3);
++
++        // 同步回本機執行日結預覽與正式交班日結對帳
++        memStorage.seedRaw('scratch_wms_products', finalProductsDoc.payload);
++        memStorage.seedRaw('scratch_wms_sales', committedSales);
++        memStorage.seedRaw('scratch_wms_sold_tickets', committedSold);
++        memStorage.seedRaw('scratch_wms_inventory_tx', []);
++        memStorage.seedRaw('scratch_wms_redeemed_tickets', {});
++
++        const shiftPreview = await api.calculateDailyShiftPreview('BRANCH_A', '2026-12-21', 5000);
++        expect(shiftPreview.cashSalesTotal).toBe(1200);
++        expect(shiftPreview.digitalSalesTotal).toBe(0);
++        expect(shiftPreview.expectedDrawerCash).toBe(6200); // 零用金 5,000 + 現金營收 1,200
++
++        const handoverRes = await api.createShiftHandoverReport({
++          storeId: 'BRANCH_A',
++          shiftDate: '2026-12-21',
++          cashierName: '朝富店員A',
++          openingCash: 5000,
++          actualCountedCash: 6200
++        });
++        expect(handoverRes.ok).toBe(true);
++        expect(handoverRes.report?.cashSalesTotal).toBe(1200);
++        expect(handoverRes.report?.expectedDrawerCash).toBe(6200);
++        expect(handoverRes.report?.cashVariance).toBe(0);
++      } finally {
++        if (prevKService === undefined) delete process.env.K_SERVICE;
++        else process.env.K_SERVICE = prevKService;
++        fs.rmSync(tmpDir, { recursive: true, force: true });
++      }
++    });
++  });
+ });
++
+diff -ruN a/src/types/index.ts b/src/types/index.ts
+--- a/src/types/index.ts	2026-12-21 10:16:06.606189510 +0000
++++ b/src/types/index.ts	2026-12-21 10:16:06.526873077 +0000
+@@ -838,7 +838,8 @@
+     | 'BOOK_ALREADY_SOLD'
+     | 'ALREADY_IN_CART'
+     | 'TICKET_DAMAGED_OR_VOIDED'
+-    | 'BOOK_VOIDED_OR_RETURNED';
++    | 'BOOK_VOIDED_OR_RETURNED'
++    | 'SCAN_INDEX_NOT_READY';
+   canonicalSerial: string;
+   bookSerial?: string;
+   ticketNo?: string;

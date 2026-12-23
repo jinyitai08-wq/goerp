@@ -1,0 +1,209 @@
+--- a/src/services/cloudSync.ts
++++ b/src/services/cloudSync.ts
+@@ -545,26 +545,38 @@
+ }
+ loadPersistedAtomicQueues();
+ 
++let queueStorageFailed = false;
++const storageWarning = '無法完整保存同步佇列。請勿關閉或重新整理頁面，暫停新增交易並立即核對原單。';
++
+ function persistAtomicQueues(): void {
+   try {
+-    if (typeof globalThis === 'undefined' || !globalThis.localStorage) return;
++    const storage = globalThis.localStorage;
++    if (!storage) {
++      // A non-browser caller may intentionally use memory-only queues.
++      queueStorageFailed = typeof window !== 'undefined';
++      return;
++    }
++    // Save conflicts before removing the corresponding pending records.
++    if (conflictedAtomicOps.size > 0) {
++      storage.setItem(ATOMIC_CONFLICT_OPS_STORAGE_KEY, JSON.stringify([...conflictedAtomicOps.values()]));
++    } else {
++      storage.removeItem(ATOMIC_CONFLICT_OPS_STORAGE_KEY);
++    }
+     if (pendingAtomicOps.size > 0) {
+-      globalThis.localStorage.setItem(
+-        ATOMIC_PENDING_OPS_STORAGE_KEY,
+-        JSON.stringify(Array.from(pendingAtomicOps.values()).slice(0, 200))
+-      );
++      storage.setItem(ATOMIC_PENDING_OPS_STORAGE_KEY, JSON.stringify([...pendingAtomicOps.values()]));
+     } else {
+-      globalThis.localStorage.removeItem(ATOMIC_PENDING_OPS_STORAGE_KEY);
+-    }
+-    if (conflictedAtomicOps.size > 0) {
+-      globalThis.localStorage.setItem(
+-        ATOMIC_CONFLICT_OPS_STORAGE_KEY,
+-        JSON.stringify(Array.from(conflictedAtomicOps.values()).slice(0, 200))
+-      );
+-    } else {
+-      globalThis.localStorage.removeItem(ATOMIC_CONFLICT_OPS_STORAGE_KEY);
+-    }
+-  } catch {}
++      storage.removeItem(ATOMIC_PENDING_OPS_STORAGE_KEY);
++    }
++    queueStorageFailed = false;
++  } catch {
++    queueStorageFailed = true;
++  }
++}
++
++// Both response shapes in server.ts include a version. HTTP success alone
++// does not constitute a durable commit receipt.
++function hasAtomicReceipt(res: Response, body: any): boolean {
++  return res.ok && body?.ok === true && Number.isSafeInteger(body.version) && body.version >= 0;
+ }
+ 
+ export function getPendingAtomicSyncOps(): PendingAtomicSyncOp[] {
+@@ -688,6 +700,11 @@
+     delete enriched.lastSyncTime;
+   }
+ 
++  if (queueStorageFailed) {
++    enriched.status = 'error';
++    enriched.errorMessage = storageWarning;
++    delete enriched.lastSyncTime;
++  }
+   currentSyncInfo = { ...currentSyncInfo, ...enriched };
+   statusListeners.forEach(listener => {
+     try {
+@@ -1554,7 +1571,7 @@
+         body: JSON.stringify(op.payload)
+       });
+       const resJson = await res.json().catch(() => null);
+-      if (res.ok) {
++      if (hasAtomicReceipt(res, resJson)) {
+         pendingAtomicOps.delete(op.opId);
+         confirmedIds.push(op.opId);
+         continue;
+@@ -1998,7 +2015,7 @@
+         });
+         serverHttpStatus = res.status;
+         const resJson = await res.json().catch(() => null);
+-        if (res.ok) {
++        if (hasAtomicReceipt(res, resJson)) {
+           serverTxSucceeded = true;
+           if (resJson && typeof resJson.timestamp === 'number' && resJson.timestamp > now) {
+             for (const k of [...Object.keys(cleanUpserts), ...Object.keys(cleanSnapshots), ...Object.keys(cleanDeletes)]) {
+@@ -2006,6 +2023,11 @@
+             }
+           }
+           return true;
++        }
++        if (res.ok) {
++          serverErrorCode = 'INVALID_COMMIT_RECEIPT';
++          serverErrorMessage = '未取得有效提交回條，請以原單號核對';
++          return false;
+         }
+         serverErrorCode = String(resJson?.errorCode || `HTTP_${res.status}`);
+         serverErrorMessage = String(resJson?.error || `伺服器同步失敗 (HTTP ${res.status})`);
+@@ -2150,13 +2172,13 @@
+       });
+       return {
+         ok: false,
+-        outcome: 'queued_offline',
++        outcome: queueStorageFailed ? 'error' : 'queued_offline',
+         opId: effectiveOpId,
+         firestoreConfirmed: false,
+         serverConfirmed: false,
+         httpStatus: serverHttpStatus,
+-        errorCode: serverErrorCode || (firestoreTimedOut ? 'TIMEOUT' : 'UNCONFIRMED'),
+-        error: serverErrorMessage || '本機已存，待雲端確認同步'
++        errorCode: queueStorageFailed ? 'QUEUE_STORAGE_FAILED' : serverErrorCode || (firestoreTimedOut ? 'TIMEOUT' : 'UNCONFIRMED'),
++        error: queueStorageFailed ? storageWarning : serverErrorMessage || '本機已存，待雲端確認同步'
+       };
+     }
+ 
+--- a/src/services/api.ts
++++ b/src/services/api.ts
+@@ -8096,7 +8096,7 @@
+           storeId,
+           storeName,
+           targetDocId: newSale.saleNo,
+-          summary: `${storeName} 完成 POS 銷售結帳 [${newSale.saleNo}] 總計 NT$ ${newSale.totalAmount.toLocaleString()}${redemptionNote} (本號: ${involvedBookSerials.join(', ') || '-'}，收銀員: ${newSale.cashier}) 並已同步雲端`,
++          summary: `${storeName} 完成 POS 銷售結帳 [${newSale.saleNo}] 總計 NT$ ${newSale.totalAmount.toLocaleString()}${redemptionNote} (本號: ${involvedBookSerials.join(', ') || '-'}，收銀員: ${newSale.cashier})，結帳時雲端提交狀態：${cloudCommitted ? "已確認" : "待核對"}`,
+           riskLevel: 'LOW',
+           status: 'SUCCESS'
+         }).catch(() => {});
+--- /dev/null
++++ b/src/__tests__/sync-receipt-queue.test.ts
+@@ -0,0 +1,79 @@
++import { it, vi, expect, beforeEach, afterEach } from 'vitest';
++
++const cache = new Map<string, string>();
++beforeEach(() => {
++  cache.clear();
++  vi.stubGlobal('localStorage', {
++    getItem: (key: string) => cache.get(key) ?? null,
++    setItem: (key: string, value: string) => cache.set(key, value),
++    removeItem: (key: string) => cache.delete(key),
++    clear: () => cache.clear()
++  });
++});
++afterEach(() => {
++  vi.restoreAllMocks();
++  vi.unstubAllGlobals();
++  vi.resetModules();
++});
++async function loadSync() {
++  vi.resetModules();
++  const c = await import('../services/cloudSync');
++  c.setForceBackendApiForTest(true);
++  return c;
++}
++function payload(i: number) {
++  const saleId = 's' + i;
++  return { saleId, skipFirestore: true,
++    upserts: { scratch_sales_v1: [{ id: saleId, storeId: 'HQ', totalAmount: 100 }] } };
++}
++
++for (const status of [503, 409]) {
++  it('retains all 201 records on reload after HTTP ' + status, async () => {
++    const c = await loadSync();
++    vi.stubGlobal('fetch', async () => new Response('{"ok":false}', { status }));
++    for (let i = 1; i <= 201; i++) await c.executeAtomicCloudMutation(payload(i));
++    const ids = (m: typeof c) => (status === 503 ? m.getPendingAtomicSyncOps() :
++      m.getConflictedAtomicSyncOps()).map(row => row.saleId);
++    expect(ids(c)).toHaveLength(201);
++    expect(ids(await loadSync())).toEqual(ids(c));
++  });
++}
++
++for (const [body, valid] of [
++  ['{"ok":false}', false], ['<html>offline</html>', false],
++  ['{"ok":true}', false], ['{"ok":true,"version":1}', true]
++] as const) {
++  it('checks the atomic response ' + body, async () => {
++    const c = await loadSync();
++    vi.stubGlobal('fetch', async () => new Response(body, { status: 200 }));
++    const result = await c.executeAtomicCloudMutation(payload(1));
++    expect(result.ok).toBe(valid);
++    expect(c.getSyncStatus().status === 'synced').toBe(valid);
++    expect(c.getPendingAtomicSyncOps().length).toBe(valid ? 0 : 1);
++  });
++}
++
++it('keeps a pending operation until a valid replay receipt arrives', async () => {
++  const c = await loadSync();
++  const replies = [new Response('{}', {status: 503}), new Response('{"ok":false}'),
++    new Response('{"ok":true,"version":4,"idempotentReplay":true}')];
++  vi.stubGlobal('fetch', async () => replies.shift());
++  await c.executeAtomicCloudMutation(payload(1));
++  const first = await c.reconcilePendingAtomicOps();
++  expect(first.confirmedIds).toEqual([]);
++  expect(c.getPendingAtomicSyncOps()).toHaveLength(1);
++  expect((await c.reconcilePendingAtomicOps()).confirmedIds).toEqual(['s1']);
++  expect(c.getPendingAtomicSyncOps()).toHaveLength(0);
++});
++
++it('does not claim local persistence after a storage quota error', async () => {
++  const c = await loadSync();
++  vi.spyOn(globalThis.localStorage, 'setItem').mockImplementation(() => {
++    throw new Error('QuotaExceededError');
++  });
++  vi.stubGlobal('fetch', async () => new Response('{}', {status: 503}));
++  const result = await c.executeAtomicCloudMutation(payload(1));
++  expect(c.getPendingAtomicSyncOps()).toHaveLength(1);
++  expect(result.errorCode).toBe('QUEUE_STORAGE_FAILED');
++  expect(c.getSyncStatus().status).toBe('error');
++});

@@ -1,0 +1,10 @@
+{
+  "name": "Remix 台灣彩券刮刮樂雲端進銷存系統",
+  "description": "專為台灣彩券刮刮樂設計之多門市進銷存管理系統，支援總店統一進貨、分店調撥配發、USB/Web Serial 二維條碼掃描槍全域防呆讀取、各面額庫存統計與門市零售結帳。",
+  "requestFramePermissions": [
+    "camera"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

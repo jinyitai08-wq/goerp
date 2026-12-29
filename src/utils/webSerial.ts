@@ -478,6 +478,31 @@ export function mapStoreIdToStorePlace(storeId?: StoreId): WorkstationStorePlace
   return '彰化總店';
 }
 
+export interface ScanBurstStats {
+  chars: number;
+  transferMs: number;
+}
+
+/** 字元之間停頓超過此時間，才視為另一次輸入 */
+const BURST_MAX_PAUSE_MS = 1500;
+
+/**
+ * 是否為應忽略的「按鍵自動重複」(auto-repeat)。
+ * 掃描器的放開訊號延遲超過約 0.5 秒時，Windows 會誤認按鍵被按住而連續重送：
+ * 數字會變成 0039897000000000032 之類的亂碼，Enter 則可能在刷完後觸發結帳。
+ * 掃描器與人工輸入券號都不需要按住不放，故直接忽略；金額等數字欄位與多行文字不受影響。
+ */
+export function isUnwantedKeyAutoRepeat(
+  e: { repeat?: boolean; key?: string; code?: string; ctrlKey?: boolean; metaKey?: boolean; altKey?: boolean },
+  target?: { tagName?: string; type?: string; isContentEditable?: boolean } | null
+): boolean {
+  if (!e.repeat) return false;
+  if (target?.isContentEditable || target?.tagName === 'TEXTAREA') return false;
+  if (e.key === 'Enter') return true;
+  if (target?.tagName === 'INPUT' && target.type === 'number') return false;
+  return /^[0-9-]$/.test(mapKeyboardCodeToAscii(e, true));
+}
+
 class HardwareIntegrationService {
   private port: any = null;
   private reader: any = null;
@@ -522,6 +547,16 @@ class HardwareIntegrationService {
   public lastKeyActivityPerfTs: number = 0;
   private lastKeypressHandledTime: number = 0;
   private autoCommitTimer: any = null;
+  /**
+   * 同一次輸入的完整字元（不因單次停頓超過 50ms 而清空）。
+   * 掃描器中途停頓時，barcodeBuffer / keyBuffer 只剩後半段，須以此還原完整券號，避免把尾碼誤判成另一本彩券。
+   */
+  private burstRaw: string = '';
+  private burstStartTs: number = 0;
+  private burstLastTs: number = 0;
+  private burstMaxGapMs: number = 0;
+  /** 最近一次輸入的字數與傳輸時間（第一碼到最後一碼），用於分辨「掃描器傳輸慢」與「系統處理慢」 */
+  public lastBurstStats: ScanBurstStats | null = null;
   private isGlobalKeyboardWedgeActive: boolean = true;
   private isImeFilterActive: boolean = true;
 
@@ -966,6 +1001,7 @@ class HardwareIntegrationService {
     this.barcodeBuffer = '';
     this.keyBuffer = [];
     this.keyIntervals = [];
+    this.resetBurst();
     if (this.autoCommitTimer) {
       clearTimeout(this.autoCommitTimer);
       this.autoCommitTimer = null;
@@ -1830,12 +1866,61 @@ class HardwareIntegrationService {
    * - 採用物理按鍵碼 `e.code` (Digit0~9, Numpad0~9, Minus) 強制還原 ASCII，即使微軟注音開啟也不會變亂碼
    * - 自動送出前檢查 `isComplete`，若條碼尚未完整則延後 400ms 再檢查，避免將殘缺條碼直接入帳
    */
+  private resetBurst() {
+    this.burstRaw = '';
+    this.burstStartTs = 0;
+    this.burstLastTs = 0;
+    this.burstMaxGapMs = 0;
+  }
+
+  /** 記錄每個實體按鍵；停頓超過 BURST_MAX_PAUSE_MS 才視為新的一次輸入 */
+  public trackBurstKey(char: string, eventTs: number) {
+    const gap = this.burstRaw ? Math.max(0, eventTs - this.burstLastTs) : 0;
+    if (!this.burstRaw || gap > BURST_MAX_PAUSE_MS) {
+      this.resetBurst();
+      this.burstStartTs = eventTs;
+    } else {
+      this.burstMaxGapMs = Math.max(this.burstMaxGapMs, gap);
+    }
+    this.burstRaw += char;
+    this.burstLastTs = eventTs;
+    this.lastBurstStats = {
+      chars: this.burstRaw.length,
+      transferMs: Math.round(this.burstLastTs - this.burstStartTs)
+    };
+  }
+
+  /** 按鍵仍被視為按住：延長本次輸入，且尚未送完前不可自動送出 */
+  private noteHeldKey(eventTs: number) {
+    if (this.burstRaw) this.burstLastTs = eventTs;
+    if (this.autoCommitTimer) {
+      clearTimeout(this.autoCommitTimer);
+      this.autoCommitTimer = null;
+    }
+  }
+
+  /** 緩衝區只剩券號尾段時，還原為完整的台彩 10 / 11 碼券號；其他情況維持原值 */
+  public recoverTruncatedCandidate(candidate: string): string {
+    const raw = this.burstRaw;
+    if (raw.length <= candidate.length || !raw.endsWith(candidate)) return candidate;
+    if (!/^0{1,2}\d{9}$/.test(raw)) return candidate;
+    return parseTaiwanLotteryBarcode(raw).isComplete ? raw : candidate;
+  }
+
   private initKeyboardWedgeListener() {
     if (typeof window === 'undefined') return;
 
     const getEventTimestamp = (e: KeyboardEvent): number => {
       return typeof e.timeStamp === 'number' && e.timeStamp > 0 ? e.timeStamp : Date.now();
     };
+
+    // 最先執行：忽略按鍵自動重複，避免寫入輸入框、掃描緩衝區或重複觸發 Enter
+    window.addEventListener('keydown', (e: KeyboardEvent) => {
+      if (!isUnwantedKeyAutoRepeat(e, e.target as HTMLInputElement | null)) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      this.noteHeldKey(getEventTimestamp(e));
+    }, { capture: true });
 
     // 6A. 使用者指定的 window.addEventListener('keypress') 全網頁背景攔截邏輯
     window.addEventListener('keypress', (e: KeyboardEvent) => {
@@ -1861,9 +1946,10 @@ class HardwareIntegrationService {
 
       // 當抓到 FT-6800 自動附加的 Enter 結束符號
       if (e.key === 'Enter') {
-        const finalBarcode = this.barcodeBuffer.trim();
+        const finalBarcode = this.recoverTruncatedCandidate(this.barcodeBuffer.trim());
         if (finalBarcode.length >= 3) {
           e.preventDefault();
+          this.resetBurst();
           const avgInterval = this.keyIntervals.length > 0
             ? Math.round((this.keyIntervals.reduce((a, b) => a + b, 0) / this.keyIntervals.length) * 10) / 10
             : 8;
@@ -1913,6 +1999,13 @@ class HardwareIntegrationService {
       if (typeof performance !== 'undefined') this.lastKeyActivityPerfTs = performance.now();
 
       const now = Date.now();
+      if (e.key === 'Backspace' || e.key === 'Delete' || e.key === 'Escape') {
+        this.resetBurst(); // 人工修改或清除輸入，不可再用舊字元還原
+      } else if (!e.ctrlKey && !e.altKey && !e.metaKey) {
+        const burstChar = mapKeyboardCodeToAscii(e, this.isImeFilterActive);
+        if (burstChar) this.trackBurstKey(burstChar, getEventTimestamp(e));
+      }
+
       // 若剛剛已由 keypress 完成 Enter 觸發，避免重複觸發
       if (now - this.lastKeypressHandledTime < 35) return;
 
@@ -1930,6 +2023,8 @@ class HardwareIntegrationService {
 
       // 若焦點在一般輸入框且打字速度慢 (> 50ms)，代表員工正在手動打字輸入，不干擾手動輸入
       if (isInputFocused && !target.dataset.allowGlobalScan && timeDiff > (this.workstationConfig.interKeySpeedThresholdMs || 50) && this.keyBuffer.length < 3) {
+        // 慢速輸入的 Enter 由輸入框自行送出完整內容，結束本次輸入
+        if (e.key === 'Enter' || e.key === 'Tab') this.resetBurst();
         return;
       }
 
@@ -1943,9 +2038,12 @@ class HardwareIntegrationService {
       }
 
       if (e.key === 'Enter' || e.key === 'Tab' || e.key === '\x03') {
-        const candidate = (this.barcodeBuffer.trim().length >= 3)
-          ? this.barcodeBuffer.trim()
-          : this.keyBuffer.join('');
+        const candidate = this.recoverTruncatedCandidate(
+          (this.barcodeBuffer.trim().length >= 3)
+            ? this.barcodeBuffer.trim()
+            : this.keyBuffer.join('')
+        );
+        this.resetBurst();
         if (candidate.length >= 3) {
           e.preventDefault();
           this.barcodeBuffer = '';
@@ -1962,24 +2060,36 @@ class HardwareIntegrationService {
           if (this.f6800Config.autoCommitWithoutEnter !== false && (this.keyBuffer.length >= 6 || this.barcodeBuffer.length >= 6)) {
             this.autoCommitTimer = setTimeout(() => {
               if (this.keyBuffer.length >= 6 || this.barcodeBuffer.length >= 6) {
-                const candidate = (this.barcodeBuffer.trim().length >= this.keyBuffer.length)
-                  ? this.barcodeBuffer.trim()
-                  : this.keyBuffer.join('');
+                const candidate = this.recoverTruncatedCandidate(
+                  (this.barcodeBuffer.trim().length >= this.keyBuffer.length)
+                    ? this.barcodeBuffer.trim()
+                    : this.keyBuffer.join('')
+                );
                 const check = parseTaiwanLotteryBarcode(candidate);
-                if (check.isComplete) {
+                // 未滿 9 碼，或傳輸中途曾停頓時，可能只是券號前段，需再多等一段時間才可送出
+                const mayStillBeSending =
+                  this.burstRaw.length < 9 ||
+                  this.burstMaxGapMs > (this.workstationConfig.interKeySpeedThresholdMs || 50);
+                if (check.isComplete && !mayStillBeSending) {
+                  this.resetBurst();
                   this.keyBuffer = [];
                   this.barcodeBuffer = '';
                   this.emitScan(candidate, 'keyboard_wedge', 'AUTO_IDLE_140MS', 8);
                 } else {
                   // 若條碼尚未完整（例如 10 碼只收到 9 碼），再等待 400ms 給掃描槍補齊尾碼
                   this.autoCommitTimer = setTimeout(() => {
-                    const delayedCandidate = (this.barcodeBuffer.trim().length >= this.keyBuffer.length)
-                      ? this.barcodeBuffer.trim()
-                      : this.keyBuffer.join('');
+                    const delayedCandidate = this.recoverTruncatedCandidate(
+                      (this.barcodeBuffer.trim().length >= this.keyBuffer.length)
+                        ? this.barcodeBuffer.trim()
+                        : this.keyBuffer.join('')
+                    );
+                    const wasSlowBurst = this.burstMaxGapMs > (this.workstationConfig.interKeySpeedThresholdMs || 50);
+                    this.resetBurst();
                     this.keyBuffer = [];
                     this.barcodeBuffer = '';
                     const delayedCheck = parseTaiwanLotteryBarcode(delayedCandidate);
-                    if (delayedCheck.isComplete) {
+                    // 慢速傳輸時，00 開頭的 9 碼可能是 10 碼券號少了尾碼，不可自動送出，改等 Enter
+                    if (delayedCheck.isComplete && !(wasSlowBurst && /^00\d{7}$/.test(delayedCandidate))) {
                       this.emitScan(delayedCandidate, 'keyboard_wedge', 'AUTO_IDLE_540MS', 8);
                     } else {
                       console.warn('[FT-6800] 偵測到不完整殘缺條碼，已攔截丟棄並等待重掃:', delayedCandidate);
@@ -2394,12 +2504,17 @@ export const hardwareService = new HardwareIntegrationService();
 // 收銀畫面「掃描反應時間」量測：從掃描器最後一個按鍵 (Enter 或最後一碼) 到畫面更新完成。
 export interface ScanLatencySample {
   ms: number;
+  /** 掃描器從第一碼傳到最後一碼的時間與平均每字間隔（系統無法縮短，由掃描器設定與連線決定） */
+  transferMs?: number;
+  avgCharMs?: number;
   withEnter: boolean;
   terminator: string;
   at: number;
 }
 
 export const SCAN_LATENCY_TARGET_MS = 100;
+/** 平均每字超過此值即視為慢速輸入（正常掃描器約 8~12 ms） */
+export const SLOW_SCANNER_CHAR_MS = 50;
 const MAX_SAMPLES = 50;
 const samples: ScanLatencySample[] = [];
 const listeners = new Set<() => void>();
@@ -2417,7 +2532,11 @@ export const resetScanLatency = (): void => {
 };
 
 /** 在掃描已送入收銀流程後呼叫；等下一次畫面繪製完成再記錄耗時。startPerfTs 必須是 performance.now() 時間。 */
-export const recordScanLatencyAfterPaint = (startPerfTs: number, terminator: string | undefined): void => {
+export const recordScanLatencyAfterPaint = (
+  startPerfTs: number,
+  terminator: string | undefined,
+  burst?: ScanBurstStats | null
+): void => {
   if (typeof performance === 'undefined' || typeof requestAnimationFrame === 'undefined') return;
   if (!(startPerfTs > 0)) return;
   // 只量剛發生的鍵盤掃描；藍牙 GATT / 客顯轉送等沒有按鍵時間的來源不列入
@@ -2427,7 +2546,10 @@ export const recordScanLatencyAfterPaint = (startPerfTs: number, terminator: str
   requestAnimationFrame(() => {
     setTimeout(() => {
       const ms = Math.round((performance.now() - startPerfTs) * 10) / 10;
-      samples.push({ ms, withEnter, terminator: term, at: Date.now() });
+      const timing = burst && burst.chars > 1
+        ? { transferMs: burst.transferMs, avgCharMs: Math.round(burst.transferMs / (burst.chars - 1)) }
+        : {};
+      samples.push({ ms, withEnter, terminator: term, at: Date.now(), ...timing });
       if (samples.length > MAX_SAMPLES) samples.splice(0, samples.length - MAX_SAMPLES);
       listeners.forEach(cb => cb());
     }, 0);

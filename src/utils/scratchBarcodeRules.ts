@@ -514,6 +514,8 @@ export const parseTaiwanLotteryBarcode = (
         bookSerial = clean.slice(4, 10);
         ticketNoString = clean.slice(10, 13);
         ticketNo = parseInt(ticketNoString, 10);
+        // 兩種結構都找不到 001~100 的張號：是亂碼或兩張券相接，不可猜測成某一本
+        isComplete = false;
       }
     }
     // 若長度為 6 位 (如 019188 或 123456 整本本號)
@@ -550,6 +552,10 @@ export const parseTaiwanLotteryBarcode = (
 
   // 檢查張號合法範圍 (刮刮樂每本最多 100 張，張號必須介於 1 ~ 100；000 僅允許測試本頭相容)
   if (format === 'unknown' || !bookSerial || bookSerial.length < 3) {
+    isComplete = false;
+  }
+  // 本號不會全為 0（多半是掃描器重複送出 0 的亂碼）
+  if (/^0{6,}$/.test(bookSerial)) {
     isComplete = false;
   }
   if (ticketNo !== undefined && (Number.isNaN(ticketNo) || ticketNo < 0 || ticketNo > 100)) {

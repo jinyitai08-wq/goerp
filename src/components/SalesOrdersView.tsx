@@ -53,7 +53,8 @@ import {
   resetScanLatency,
   subscribeScanLatency,
   summarizeScanLatency,
-  SCAN_LATENCY_TARGET_MS
+  SCAN_LATENCY_TARGET_MS,
+  SLOW_SCANNER_CHAR_MS
 } from '../utils/webSerial';
 import { offlineManager } from '../utils/offlineManager';
 import { canUserViewCostAndProfit, isClerkRoleAccount } from '../services/permissions';
@@ -291,18 +292,13 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
     }
     setLastMatchedInboundLabel(null);
     if (unboundBookMeta) {
-      setQuickBindProductId(prev => {
-        if (prev && products.some(p => p.id === prev && p.status === 'active' && p.category !== 'general_merchandise')) {
-          return prev;
-        }
-        const firstActive = products.find(p => p.status === 'active' && p.category !== 'general_merchandise');
-        return firstActive?.id || '';
-      });
+      // 不預選期別：預選清單第一項或上次選項，容易讓收銀員直接按確認而把整本綁到錯誤期別
+      setQuickBindProductId('');
     }
     setPosErrorAlert({ title, detail, code, isSoldAlarm, soldMeta, unboundBookMeta, insufficientStockMeta });
     setShortcutFeedback(`🚨 【${title}】${detail}`);
     setTimeout(() => setShortcutFeedback(null), 5000);
-  }, [products]);
+  }, []);
 
   const handleQuickBindAndOpenBook = async () => {
     const meta = posErrorAlert?.unboundBookMeta;
@@ -508,7 +504,9 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
       if (posViewModeRef.current === 'pos_sell') {
         const scanStartPerfTs = scanRes.source === 'keyboard_wedge' ? hardwareService.lastKeyActivityPerfTs : 0;
         enqueueBarcodeScan(scanRes.cleanCode);
-        recordScanLatencyAfterPaint(scanStartPerfTs, scanRes.terminatorDetected);
+        recordScanLatencyAfterPaint(scanStartPerfTs, scanRes.terminatorDetected, hardwareService.lastBurstStats);
+        // 無 Enter 結尾時輸入框仍留著這張券號，需清空以免與下一張相接
+        if (scanRes.source === 'keyboard_wedge') setBarcodeInput('');
       } else if (posViewModeRef.current === 'shift_handover') {
         latestBoundaryScanRef.current(scanRes.cleanCode);
       }
@@ -2563,6 +2561,12 @@ export const SalesOrdersView: React.FC<SalesOrdersViewProps> = ({
                       }
                       if (barcodeInput.trim()) {
                         handleBarcodeScan();
+                        // 慢速輸入不會經過全域掃描監聽，也要列入量測，否則畫面會停在舊數字
+                        recordScanLatencyAfterPaint(
+                          hardwareService.lastKeyActivityPerfTs,
+                          'CR/Enter',
+                          hardwareService.lastBurstStats
+                        );
                       } else if (cartItems.length > 0) {
                         e.preventDefault();
                         handleCheckout();
@@ -4181,6 +4185,11 @@ export const ScanLatencyBadge: React.FC = () => {
       <span className="text-slate-400">
         近 {stats.count} 次：中位 {stats.median} ms／最慢 {stats.max} ms／超過 {SCAN_LATENCY_TARGET_MS} ms {stats.overTarget} 次
       </span>
+      {stats.last.avgCharMs !== undefined && stats.last.avgCharMs > SLOW_SCANNER_CHAR_MS && (
+        <span className="text-amber-300" data-testid="slow-scanner-warning">
+          輸入過慢：{((stats.last.transferMs || 0) / 1000).toFixed(1)} 秒（每字約 {stats.last.avgCharMs} ms）。若是用掃描器，請檢查接線並縮短掃描器的「字元間隔」
+        </span>
+      )}
       {stats.noEnterCount > 0 && (
         <span className="text-amber-300">請將掃描器設定為「後綴 Enter (CR)」</span>
       )}
